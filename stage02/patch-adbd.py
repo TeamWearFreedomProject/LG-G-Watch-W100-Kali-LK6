@@ -28,3 +28,11 @@ if "#include <stdint.h>" not in hex_text:
     first_include = hex_text.index("#include ")
     hex_cpp.write_text(hex_text[:first_include] + "#include <stdint.h>\n" + hex_text[first_include:])
 print("libbase/hex.cpp: explicit stdint.h dependency verified.")
+
+# zip_writer.h must be self-contained even with modern libstdc++ headers.
+zip_header = Path("system/libziparchive/include/ziparchive/zip_writer.h")
+zip_text = zip_header.read_text()
+if "#include <stdint.h>" not in zip_text:
+    first_include = zip_text.index("#include ")
+    zip_header.write_text(zip_text[:first_include] + "#include <stdint.h>\n" + zip_text[first_include:])
+print("libziparchive/zip_writer.h: explicit stdint.h dependency verified.")
