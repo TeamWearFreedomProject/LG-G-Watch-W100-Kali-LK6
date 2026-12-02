@@ -1,0 +1,71 @@
+name: Linux 6.18 ARMv7 baseline
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/kernel-baseline.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ARCH: arm
+      CROSS_COMPILE: arm-linux-gnueabihf-
+      KERNEL_VERSION: '6.18'
+      SOURCE_SHA256: '9106a4605da9e31ff17659d958782b815f9591ab308d03b0ee21aad6c7dced4b'
+    steps:
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf build-essential flex bison bc libssl-dev libelf-dev libncurses-dev device-tree-compiler cpio xz-utils curl rsync kmod
+          arm-linux-gnueabihf-gcc --version
+      - name: Download and verify kernel source
+        run: |
+          curl --fail --location --retry 3 --output linux.tar.xz "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz"
+          echo "${SOURCE_SHA256}  linux.tar.xz" | sha256sum -c -
+          tar -xf linux.tar.xz
+      - name: Configure Qualcomm ARMv7 baseline
+        working-directory: linux-6.18
+        run: |
+          make qcom_defconfig
+          make olddefconfig
+          grep -E 'CONFIG_(ARCH_QCOM|DRM_MSM|MSM_IOMMU|BLK_DEV_INITRD|USB_GADGET)=' .config
+      - name: Compile kernel, modules and Lenok reference DTB
+        working-directory: linux-6.18
+        run: |
+          make -j"$(nproc)" zImage modules qcom/qcom-apq8026-lg-lenok.dtb 2>&1 | tee ../build.log
+        shell: bash
+      - name: Package baseline artifacts
+        working-directory: linux-6.18
+        run: |
+          mkdir -p ../artifacts/modules
+          cp arch/arm/boot/zImage ../artifacts/
+          cp arch/arm/boot/dts/qcom/qcom-apq8026-lg-lenok.dtb ../artifacts/
+          cp .config ../artifacts/kernel.config
+          cp System.map ../artifacts/
+          make INSTALL_MOD_PATH="$PWD/../artifacts/modules" modules_install
+          find ../artifacts/modules -type l -name build -delete
+          tar -C ../artifacts/modules -cJf ../artifacts/modules.tar.xz .
+          rm -rf ../artifacts/modules
+          printf '%s\n' 'BUILD BASELINE ONLY. Lenok DTB is a reference, NOT a Dory DTB. No boot image, no rootfs. DO NOT FLASH.' > ../artifacts/README.txt
+          (cd ../artifacts && sha256sum zImage *.dtb kernel.config System.map modules.tar.xz > SHA256SUMS)
+      - name: Upload build outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-6.18-armv7-reference-NOT-FOR-FLASH
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 14
