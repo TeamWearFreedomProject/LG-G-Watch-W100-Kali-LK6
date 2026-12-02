@@ -5,7 +5,7 @@
  * SoC definitions: upstream qcom-msm8226.dtsi and pm8226.dtsi.
  * Board reference: upstream qcom-apq8026-lg-lenok.dts.
  * Dory REV_11 observations: APQ8026, soc_id 199, rev 2.0;
- * Synaptics RMI4 on BLSP1 I2C5 @ 0x20, LIS3DSH on I2C4 @ 0x1e,
+ * Synaptics RMI4 on BLSP1 I2C5 @ 0x20, LIS3DSH on stock Linux bus 4 (BLSP1 QUP2) @ 0x1e,
  * NT35310 280x280 DSI command-mode LCD, KGSL @ 0xfdb00000.
  * Verify board ID, RAM carveouts and rails against stock REV_11 DT
  * before enabling peripherals or attempting any boot.
@@ -52,7 +52,7 @@
 	status = "disabled";
 };
 
-&blsp1_i2c4 {
+&blsp1_i2c2 {
 	status = "disabled";
 
 	accelerometer@1e {
