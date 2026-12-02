@@ -53,9 +53,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dory-ccache
-          key: dory-armhf-clang-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: dory-armhf-clang21-v2-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            dory-armhf-clang-v1-${{ runner.os }}-
+            dory-armhf-clang21-v2-${{ runner.os }}-
       - name: Prepare signed Kali ARMhf sysroot and sources
         run: |
           set -euo pipefail
@@ -110,7 +110,19 @@ jobs:
           set -euo pipefail
           set -- rootfs/build/android-platform-tools-*/
           test "$#" = 1
-          bash stage02/cross-build.sh rootfs "$1"
+          # Match the newer Kali C++ headers using a native amd64 Kali LLVM 21 toolchain.
+          docker build --platform linux/amd64 -t dory-cross-llvm21 - <<'DOCKER'
+          FROM kalilinux/kali-rolling
+          RUN apt-get update && apt-get install -y --no-install-recommends clang-21 lld-21 llvm-21 ccache make dpkg-dev binutils python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+          ENV PATH="/usr/lib/llvm-21/bin:$PATH"
+          DOCKER
+          mkdir -p "$HOME/.cache/dory-ccache"
+          docker run --rm --platform linux/amd64 --network none \
+            --user "$(id -u):$(id -g)" \
+            -v "$PWD:/work" -w /work \
+            -v "$HOME/.cache/dory-ccache:/ccache" \
+            -e HOME=/tmp -e CCACHE_DIR=/ccache \
+            dory-cross-llvm21 bash -ec 'clang --version; clang --version | grep -E "clang version 21\\."; bash stage02/cross-build.sh rootfs "$1"' _ "$1"
           sudo install -m 755 "$1/debian/out/system/adbd" rootfs/usr/bin/adbd
           sudo chroot rootfs /usr/bin/ldd /usr/bin/adbd | tee out/adbd-cross-ldd.txt
           ! grep -q 'not found' out/adbd-cross-ldd.txt
@@ -120,7 +132,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/dory-ccache
-          key: dory-armhf-clang-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: dory-armhf-clang21-v2-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Assemble RAM-only ADB initramfs
         run: |
           set -euo pipefail
