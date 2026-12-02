@@ -73,16 +73,26 @@ jobs:
             apt-get source android-platform-tools
             cd android-platform-tools-*/
             python3 /build/patch-adbd.py
-            # Older AOSP code relies on transitive integer type declarations.
-            export DEB_CXXFLAGS_MAINT_APPEND="-include stdint.h"
-            dpkg-buildflags --get CXXFLAGS
-            dpkg-buildpackage -b -us -uc -j2
-            cd /build
-            set -- adbd_*_armhf.deb
-            test "$#" = 1
-            apt-get install -y --no-install-recommends "./$1"
-            dpkg-query -W adbd
-            test -x /usr/bin/adbd
+            # Build only the daemon and the dependencies declared by Debian.
+            # Keep the distro-installed runtime libraries; ensure their source version matches.
+            source_version=$(dpkg-parsechangelog -SVersion)
+            installed_version=$(dpkg-query -W -f="\${source:Version}" adbd)
+            if [ "$source_version" != "$installed_version" ]; then
+              echo "ADB source/runtime version mismatch: $source_version vs $installed_version"
+              exit 1
+            fi
+            grep -E "^s/adbd:" debian/rules
+            grep -E "^override_dh_auto_configure-arch:" debian/rules
+            export DEB_BUILD_OPTIONS=parallel=2
+            # Debian rules overwrite MAINT_APPEND, so use the user flag supported by dpkg-buildflags.
+            export DEB_CXXFLAGS_APPEND="-include stdint.h -include limits.h"
+            make -f debian/rules override_dh_auto_configure-arch
+            make -f debian/rules s/adbd
+            test -x debian/out/system/adbd
+            readelf -h debian/out/system/adbd
+            install -m 755 debian/out/system/adbd /usr/bin/adbd
+            strip --strip-unneeded /usr/bin/adbd
+            ldd /usr/bin/adbd
             /usr/bin/adbd --version
           '
       - name: Assemble RAM-only ADB initramfs
