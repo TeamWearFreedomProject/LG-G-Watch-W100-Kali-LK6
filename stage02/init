@@ -1,13 +1,13 @@
 #!/bin/sh
 # Temporary RAM-only bring-up. Fail closed if anything is missing.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-export HOME=/root TMPDIR=/tmp
+export HOME=/root TMPDIR=/tmp SHELL=/bin/sh
 umask 077
 mkdir -p /proc /sys /dev /run /tmp /root
-mount -t devtmpfs devtmpfs /dev || exec sleep infinity
-mount -t proc proc /proc || exec sleep infinity
-mount -t sysfs sysfs /sys || exec sleep infinity
-mount -t tmpfs tmpfs /run || exec sleep infinity
+mount -t devtmpfs devtmpfs /dev || { while :; do sleep 60; done; }
+mount -t proc proc /proc || { while :; do sleep 60; done; }
+mount -t sysfs sysfs /sys || { while :; do sleep 60; done; }
+mount -t tmpfs tmpfs /run || { while :; do sleep 60; done; }
 log() { printf '%s\n' "kali-dory: $*" > /dev/kmsg; }
 halt_init() { log "$*"; while :; do sleep 60; done; }
 mkdir -p /dev/pts /dev/usb-ffs/adb /sys/kernel/config
