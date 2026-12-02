@@ -52,10 +52,55 @@ jobs:
             grep -Fx "CONFIG_${option}=y" "$config"
           done
           dtb=input/dtb/qcom-apq8026-lg-dory.dtb
-          test "$(fdtget -t s "$dtb" / compatible)" = "lg,dory qcom,apq8026"
-          test "$(fdtget -t x "$dtb" / qcom,board-id)" = "83 b"
-          test "$(fdtget -t x "$dtb" / memory@0 reg)" = "0 20000000"
           dtc -I dtb -O dts -o out/dory.decoded.dts "$dtb"
+          python3 - "$dtb" <<'PY'
+          import pathlib, struct, sys
+
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          magic, total, off_struct, off_strings, _, version, _, _, size_strings, size_struct = struct.unpack_from(">10I", data)
+          assert magic == 0xd00dfeed and total == len(data) and version >= 17, "Invalid FDT header"
+          assert off_struct + size_struct <= total and off_strings + size_strings <= total
+          strings = data[off_strings:off_strings + size_strings]
+          block = data[off_struct:off_struct + size_struct]
+          pos = 0
+          nodes = []
+          props = {}
+          def align4(n):
+              return (n + 3) & ~3
+          while pos < len(block):
+              token = struct.unpack_from(">I", block, pos)[0]
+              pos += 4
+              if token == 1:
+                  end = block.index(b"\0", pos)
+                  nodes.append(block[pos:end].decode("ascii"))
+                  pos = align4(end + 1)
+              elif token == 2:
+                  nodes.pop()
+              elif token == 3:
+                  size, nameoff = struct.unpack_from(">II", block, pos)
+                  pos += 8
+                  name = strings[nameoff:strings.index(b"\0", nameoff)].decode("ascii")
+                  value = block[pos:pos+size]
+                  assert len(value) == size
+                  props[("/" + "/".join(nodes[1:]), name)] = value
+                  pos = align4(pos + size)
+              elif token == 4:
+                  continue
+              elif token == 9:
+                  assert not nodes
+                  break
+              else:
+                  raise ValueError(f"Unknown FDT token {token}")
+          expected = {
+              ("/", "compatible"): b"lg,dory\0qcom,apq8026\0",
+              ("/", "qcom,board-id"): struct.pack(">2I", 131, 11),
+              ("/memory@0", "reg"): struct.pack(">2I", 0, 0x20000000),
+          }
+          for key, want in expected.items():
+              actual = props.get(key)
+              print(f"{key}: actual={actual!r}; expected={want!r}", flush=True)
+              assert actual == want, f"DTB property mismatch: {key}"
+          PY
           gzip -t input/ramdisk/dory-early-initramfs.cpio.gz
           gzip -dc input/ramdisk/dory-early-initramfs.cpio.gz | cpio -it > out/initramfs-files.txt
           grep -Ex '(\./)?init' out/initramfs-files.txt
