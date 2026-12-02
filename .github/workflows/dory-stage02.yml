@@ -50,10 +50,10 @@ jobs:
           pathlib.Path("owner.pub").write_text(token + "\n")
           PY
       - name: Restore native cross compiler cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/dory-ccache
-          key: dory-armhf-clang-v1-${{ runner.os }}-${{ github.run_id }}
+          key: dory-armhf-clang-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             dory-armhf-clang-v1-${{ runner.os }}-
       - name: Prepare signed Kali ARMhf sysroot and sources
@@ -115,6 +115,12 @@ jobs:
           sudo chroot rootfs /usr/bin/ldd /usr/bin/adbd | tee out/adbd-cross-ldd.txt
           ! grep -q 'not found' out/adbd-cross-ldd.txt
           sudo chroot rootfs /usr/bin/adbd --version
+      - name: Save compiler cache even after failed compilation
+        if: always() && hashFiles('stage02/cross-build.sh') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dory-ccache
+          key: dory-armhf-clang-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Assemble RAM-only ADB initramfs
         run: |
           set -euo pipefail
