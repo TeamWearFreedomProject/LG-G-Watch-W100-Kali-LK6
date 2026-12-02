@@ -1,0 +1,129 @@
+name: Dory Stage 02 authenticated USB ADB
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static binfmt-support cpio xz-utils
+          sudo update-binfmts --enable qemu-arm
+      - name: Download verified Stage 01 and Kali userspace
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p input/root input/boot out rootfs
+          get() {
+            local run
+            run="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$1" --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+            test -n "$run"
+            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "$2" --dir "$3"
+          }
+          get dory-boot-prep.yml kali-armhf-minimal-rootfs-NOT-FOR-FLASH input/root
+          get dory-boot-image.yml kali-dory-stage01-diagnostic-boot-NOT-FOR-FLASH input/boot
+          (cd input/root && sha256sum -c SHA256SUMS)
+          (cd input/boot && sha256sum -c SHA256SUMS)
+          sudo tar --numeric-owner -xJf input/root/kali-armhf-minimal.tar.xz -C rootfs
+      - name: Check owner public key
+        env:
+          DORY_PUBLIC_KEY: ${{ secrets.DORY_ADB_PUBLIC_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os, base64, pathlib, struct
+          key = os.environ.get("DORY_PUBLIC_KEY", "").strip()
+          if not key:
+              raise SystemExit("Set the DORY_ADB_PUBLIC_KEY repository secret to the PC adbkey.pub line, never the private key.")
+          token = key.split()[0]
+          data = base64.b64decode(token, validate=True)
+          assert len(data) == 524 and struct.unpack_from("<I", data)[0] == 64, "Expected Android RSA public key"
+          pathlib.Path("owner.pub").write_text(token + "\n")
+          PY
+      - name: Rebuild ARMhf adbd from Kali source
+        run: |
+          set -euo pipefail
+          sudo cp /usr/bin/qemu-arm-static rootfs/usr/bin/
+          sudo cp -L /etc/resolv.conf rootfs/etc/resolv.conf
+          sudo mkdir -p rootfs/build rootfs/etc/apt/sources.list.d
+          printf '%s\n' 'deb-src http://http.kali.org/kali kali-rolling main contrib non-free non-free-firmware' | sudo tee rootfs/etc/apt/sources.list.d/dory-source.list >/dev/null
+          printf '#!/bin/sh\nexit 101\n' | sudo tee rootfs/usr/sbin/policy-rc.d >/dev/null
+          sudo chmod 755 rootfs/usr/sbin/policy-rc.d
+          sudo cp stage02/patch-adbd.py rootfs/build/
+          sudo mount --bind /dev rootfs/dev
+          sudo mount -t proc proc rootfs/proc
+          trap 'sudo umount rootfs/proc; sudo umount rootfs/dev' EXIT
+          sudo chroot rootfs /bin/sh -ec '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y --no-install-recommends build-essential dpkg-dev python3
+            apt-get build-dep -y android-platform-tools
+            cd /build
+            apt-get source android-platform-tools
+            cd android-platform-tools-*/
+            python3 /build/patch-adbd.py
+            dpkg-buildpackage -b -us -uc -j2
+            cd /build
+            set -- adbd_*_armhf.deb
+            test "$#" = 1
+            apt-get install -y --no-install-recommends "./$1"
+            dpkg-query -W adbd
+            test -x /usr/bin/adbd
+            /usr/bin/adbd --version
+          '
+      - name: Assemble RAM-only ADB initramfs
+        run: |
+          set -euo pipefail
+          mkdir -p stage/{bin,usr/bin,etc,dev,proc,sys,run,tmp,root,data} 
+          sudo install -m 755 rootfs/usr/bin/busybox stage/bin/busybox
+          sudo install -m 755 rootfs/usr/bin/adbd stage/usr/bin/adbd
+          sudo install -m 755 rootfs/usr/bin/bash stage/bin/bash
+          install -m 755 stage02/init stage/init
+          for a in sh mount mkdir seq sleep uname cp chmod ln cat dmesg ls grep ps id free df find tr head tail; do
+            ln -s busybox "stage/bin/$a"
+          done
+          for binary in /usr/bin/adbd /usr/bin/busybox /usr/bin/bash; do
+            sudo chroot rootfs /usr/bin/ldd "$binary" | tee -a out/ldd.txt
+          done
+          ! grep -q 'not found' out/ldd.txt
+          awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) {print $i; break}}' out/ldd.txt | sort -u | while read -r p; do
+            sudo install -D -m 755 "rootfs$p" "stage$p"
+          done
+          sudo cp -L rootfs/etc/os-release stage/etc/os-release
+          printf 'root:x:0:0:root:/root:/bin/sh\n' > stage/etc/passwd
+          printf 'root:x:0:\n' > stage/etc/group
+          install -m 600 owner.pub stage/adb_keys
+          rm owner.pub
+          sudo mknod -m 600 stage/dev/console c 5 1
+          sudo mknod -m 666 stage/dev/null c 1 3
+          sudo chroot stage /bin/busybox sh -n /init
+          sudo chroot stage /usr/bin/adbd --version | tee out/adbd-version.txt
+          # No USB endpoint exists in this test chroot. A patched daemon must refuse startup.
+          if sudo timeout 8 chroot stage /usr/bin/adbd >out/no-usb-test.txt 2>&1; then
+            echo 'Unexpected daemon success without USB'; exit 1
+          else
+            rc=$?
+            test "$rc" = 1
+          fi
+          grep -F 'Dory requires FunctionFS USB' out/no-usb-test.txt
+          (cd stage && sudo find . -print0 | sort -z | sudo cpio --null -o -H newc --owner=0:0 | gzip -9n) > out/stage02-initramfs.cpio.gz
+          gzip -t out/stage02-initramfs.cpio.gz
+      - name: Repackage verified Stage 01 kernel and DTB
+        run: |
+          python3 stage02/repack.py
+          (cd out && sha256sum *.img stage02-initramfs.cpio.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kali-dory-stage02-usb-adb-NOT-FOR-FLASH
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
