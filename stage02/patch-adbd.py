@@ -36,3 +36,17 @@ if "#include <stdint.h>" not in zip_text:
     first_include = zip_text.index("#include ")
     zip_header.write_text(zip_text[:first_include] + "#include <stdint.h>\n" + zip_text[first_include:])
 print("libziparchive/zip_writer.h: explicit stdint.h dependency verified.")
+
+# IOV_MAX is provided by the POSIX limits header with the GNU feature set.
+uio_header = Path("packages/modules/adb/sysdeps/uio.h")
+uio_text = uio_header.read_text()
+assert "IOV_MAX" in uio_text, "Unexpected ADB uio header"
+if "#include <limits.h>" not in uio_text:
+    first_include = uio_text.index("#include ")
+    uio_header.write_text(uio_text[:first_include] + "#include <limits.h>\n" + uio_text[first_include:])
+# Check the actual ARMhf toolchain before spending time on a full package build.
+import subprocess
+subprocess.run(["clang++", "-D_GNU_SOURCE", "-std=gnu++20", "-x", "c++", "-fsyntax-only", "-"],
+               input="#include <limits.h>\n#include <stdint.h>\nstatic_assert(IOV_MAX > 0);\nstatic_assert(sizeof(uint32_t) == 4);\n",
+               text=True, check=True)
+print("ARMhf toolchain preflight: IOV_MAX and fixed-width integer types available.")
