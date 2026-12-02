@@ -1,0 +1,94 @@
+name: Dory boot preparation
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/dory-boot-prep.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  stock-dt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Fetch original Dory kernel reference
+        run: |
+          set -euo pipefail
+          git init stock
+          git -C stock remote add origin https://android.googlesource.com/kernel/msm
+          git -C stock fetch --depth=1 origin android-msm-dory-3.10-kitkat-wear
+          git -C stock checkout --detach FETCH_HEAD
+      - name: Collect board definitions and evidence
+        run: |
+          set -euo pipefail
+          mkdir -p audit
+          git -C stock rev-parse HEAD > audit/source-commit.txt
+          git -C stock ls-files 'arch/arm/boot/dts/*' > audit/dts-files.txt
+          find stock/arch/arm/boot/dts -type f \( -iname '*dory*' -o -iname '*nt35310*' \) | sort > audit/dory-files.txt
+          test -s audit/dory-files.txt
+          while IFS= read -r path; do
+            printf '\n===== %s =====\n' "$path"
+            cat "$path"
+          done < audit/dory-files.txt > audit/dory-source.txt
+          grep -nEi 'board-id|msm-id|memory|reserve|usb|otg|vbus|vdd|regulator|supply|gpio|synaptics|lis3dsh' audit/dory-source.txt > audit/board-evidence.txt || true
+          git -C stock grep -n -E 'CONFIG_(PHYS_OFFSET|AUTO_ZRELADDR|ARM_APPENDED_DTB|ARM_ATAG_DTB_COMPAT)' -- 'arch/arm/configs/*dory*' > audit/boot-config.txt || true
+          printf '%s\n' 'Reference source only; no bootable image. Compare to actual REV_11 hardware and stock boot header before enabling hardware.' > audit/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dory-stock-board-audit
+          path: audit/
+          if-no-files-found: error
+          retention-days: 14
+  kali-rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Install ARMhf bootstrap tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends debootstrap qemu-user-static binfmt-support ca-certificates curl gnupg xz-utils
+          sudo update-binfmts --enable qemu-arm
+      - name: Prepare Kali archive trust
+        run: |
+          curl --fail --location --retry 3 -o kali-archive-keyring.gpg https://archive.kali.org/archive-keyring.gpg
+          gpg --batch --show-keys --with-colons kali-archive-keyring.gpg | grep -F '827C8569F2518CC677FECA1AED65462EC8D5E4C5'
+          sudo install -m 0644 kali-archive-keyring.gpg /usr/share/keyrings/kali-archive-keyring.gpg
+      - name: Bootstrap minimal Kali ARMhf
+        run: |
+          set -euo pipefail
+          sudo debootstrap --foreign --arch=armhf --variant=minbase --keyring=/usr/share/keyrings/kali-archive-keyring.gpg kali-rolling rootfs https://archive.kali.org/kali /usr/share/debootstrap/scripts/sid
+          sudo cp /usr/bin/qemu-arm-static rootfs/usr/bin/
+          sudo chroot rootfs /debootstrap/debootstrap --second-stage
+          sudo install -m 0644 kali-archive-keyring.gpg rootfs/usr/share/keyrings/kali-archive-keyring.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/kali-archive-keyring.gpg] https://archive.kali.org/kali kali-rolling main' | sudo tee rootfs/etc/apt/sources.list
+          sudo cp -L /etc/resolv.conf rootfs/etc/resolv.conf
+          printf '#!/bin/sh\nexit 101\n' | sudo tee rootfs/usr/sbin/policy-rc.d
+          sudo chmod 0755 rootfs/usr/sbin/policy-rc.d
+          sudo chroot rootfs apt-get update
+          sudo chroot rootfs env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends busybox adbd ca-certificates
+          sudo chroot rootfs dpkg --print-architecture | grep -x armhf
+          sudo chroot rootfs cat /etc/os-release
+          sudo chroot rootfs dpkg-query -W adbd
+          sudo chroot rootfs dpkg -L adbd
+      - name: Package offline rootfs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          sudo chroot rootfs dpkg-query -W > out/packages.txt
+          sudo chroot rootfs apt-get clean
+          sudo rm -rf rootfs/var/lib/apt/lists/*
+          sudo rm -f rootfs/usr/bin/qemu-arm-static rootfs/etc/resolv.conf rootfs/usr/sbin/policy-rc.d
+          sudo truncate -s 0 rootfs/etc/machine-id
+          sudo tar --numeric-owner --exclude='./dev/*' --exclude='./proc/*' --exclude='./sys/*' --exclude='./run/*' -C rootfs -cJf out/kali-armhf-minimal.tar.xz .
+          sudo chown "$(id -u):$(id -g)" out/kali-armhf-minimal.tar.xz
+          (cd out && sha256sum kali-armhf-minimal.tar.xz > SHA256SUMS)
+          printf '%s\n' 'Minimal Kali userspace with adbd installed, not configured or started. No kernel or boot.img. Not for flashing. USB-only authorized-host setup and Dory hardware validation required.' > out/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kali-armhf-minimal-rootfs-NOT-FOR-FLASH
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
