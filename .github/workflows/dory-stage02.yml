@@ -55,7 +55,9 @@ jobs:
           sudo cp /usr/bin/qemu-arm-static rootfs/usr/bin/
           sudo cp -L /etc/resolv.conf rootfs/etc/resolv.conf
           sudo mkdir -p rootfs/build rootfs/etc/apt/sources.list.d
-          printf '%s\n' 'deb-src http://http.kali.org/kali kali-rolling main contrib non-free non-free-firmware' | sudo tee rootfs/etc/apt/sources.list.d/dory-source.list >/dev/null
+          test -s rootfs/usr/share/keyrings/kali-archive-keyring.gpg
+          printf '%s\n' 'deb [signed-by=/usr/share/keyrings/kali-archive-keyring.gpg] https://archive.kali.org/kali kali-rolling main' | sudo tee rootfs/etc/apt/sources.list >/dev/null
+          printf '%s\n' 'deb-src [signed-by=/usr/share/keyrings/kali-archive-keyring.gpg] https://archive.kali.org/kali kali-rolling main' | sudo tee rootfs/etc/apt/sources.list.d/dory-source.list >/dev/null
           printf '#!/bin/sh\nexit 101\n' | sudo tee rootfs/usr/sbin/policy-rc.d >/dev/null
           sudo chmod 755 rootfs/usr/sbin/policy-rc.d
           sudo cp stage02/patch-adbd.py rootfs/build/
