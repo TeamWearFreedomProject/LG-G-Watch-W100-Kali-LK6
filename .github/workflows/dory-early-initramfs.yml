@@ -1,0 +1,66 @@
+name: Dory early initramfs validation
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'initramfs/**'
+      - '.github/workflows/dory-early-initramfs.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  initramfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build and ARM validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cpio qemu-user-static binutils-arm-linux-gnueabihf xz-utils
+      - name: Retrieve previously built Kali ARMhf userspace
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow dory-boot-prep.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          test -n "$run_id"
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name kali-armhf-minimal-rootfs-NOT-FOR-FLASH --dir input
+          (cd input && sha256sum -c SHA256SUMS)
+          mkdir -p rootfs
+          sudo tar --numeric-owner -xJf input/kali-armhf-minimal.tar.xz -C rootfs
+      - name: Assemble minimal Kali-derived diagnostics initramfs
+        run: |
+          set -euo pipefail
+          mkdir -p stage/bin stage/lib/arm-linux-gnueabihf stage/dev stage/proc stage/sys stage/run stage/etc out
+          install -m 0755 rootfs/usr/bin/busybox stage/bin/busybox
+          install -m 0755 initramfs/init stage/init
+          for applet in sh mount mkdir seq sleep uname; do
+            ln -s busybox "stage/bin/$applet"
+          done
+          for lib in ld-linux-armhf.so.3 libc.so.6 libresolv.so.2; do
+            cp -L "rootfs/usr/lib/arm-linux-gnueabihf/$lib" stage/lib/arm-linux-gnueabihf/
+          done
+          ln -s arm-linux-gnueabihf/ld-linux-armhf.so.3 stage/lib/ld-linux-armhf.so.3
+          cp -L rootfs/etc/os-release stage/etc/os-release
+          arm-linux-gnueabihf-readelf -h stage/bin/busybox | tee out/elf-header.txt
+          arm-linux-gnueabihf-readelf -d stage/bin/busybox | tee out/elf-dependencies.txt
+          qemu-arm-static -L "$PWD/stage" stage/bin/busybox true
+          qemu-arm-static -L "$PWD/stage" stage/bin/busybox sh -n stage/init
+          sudo mknod -m 600 stage/dev/console c 5 1
+          sudo mknod -m 666 stage/dev/null c 1 3
+          (cd stage && find . -print0 | sort -z | cpio --null -o -H newc --owner=0:0 | gzip -9n) > out/dory-early-initramfs.cpio.gz
+          gzip -t out/dory-early-initramfs.cpio.gz
+          gzip -dc out/dory-early-initramfs.cpio.gz | cpio -it > out/archive-files.txt
+          test "$(stat -c %s out/dory-early-initramfs.cpio.gz)" -lt 15728640
+          (cd out && sha256sum dory-early-initramfs.cpio.gz > SHA256SUMS)
+          printf '%s\n' 'Diagnostics only. No ADB daemon is started; no boot image or flashing instructions. Host authentication and USB-only transport still require verification.' > out/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dory-early-initramfs-diagnostics
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
