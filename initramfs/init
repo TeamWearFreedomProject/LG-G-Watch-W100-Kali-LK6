@@ -1,0 +1,28 @@
+#!/bin/sh
+# Early RAM-only diagnostics. No disk mounts, charging changes or network.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+mkdir -p /proc /sys /dev /run /sys/kernel/config
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t tmpfs tmpfs /run
+mount -t configfs configfs /sys/kernel/config
+log() { printf '%s\n' "kali-dory: $*" > /dev/kmsg; }
+log "early init entered"
+log "$(uname -r)"
+for i in $(seq 1 20); do
+    set -- /sys/class/udc/*
+    if [ -e "$1" ]; then
+        log "UDC available: ${1##*/}"
+        break
+    fi
+    sleep 1
+done
+if [ ! -e "$1" ]; then
+    log "UDC not found"
+fi
+# The packaged Linux adbd does not require host authentication.
+# Do not launch it until a separate authenticated USB-only build is tested.
+log "ADB intentionally disabled in this diagnostics-only revision"
+while :; do sleep 60; done
