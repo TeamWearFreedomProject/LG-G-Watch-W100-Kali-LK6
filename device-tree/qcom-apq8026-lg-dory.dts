@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 /*
  * LG G Watch W100 (dory), Linux 6.18.
- * Stage 05: compile-only board description; NOT a boot-ready DTB.
+ * Stage 08: USB peripheral bring-up candidate; NOT validated on hardware.
  * SoC definitions: upstream qcom-msm8226.dtsi and pm8226.dtsi.
  * Board reference: upstream qcom-apq8026-lg-lenok.dts.
  * Dory REV_11 observations: APQ8026, soc_id 199, rev 2.0;
@@ -9,7 +9,7 @@
  * NT35310 280x280 DSI command-mode LCD, KGSL @ 0xfdb00000.
  * Stock reference commit 04a77e80d63a6b792970c8567447f70d76ac7be4.
  * Board ID and reserved-memory layout from stock REV_11 audit.
- * Verify actual RAM map, USB PHY rails and boot header before boot.
+ * RAM map and PHY voltages corroborated by stock logs and source.
  */
 
 /dts-v1/;
@@ -31,8 +31,14 @@
 	/* Stock memory-hole range: 0x02f00000 through 0x03bfffff.
 	 * Keep common SMEM at 0x03000000 (1 MiB), split the stock
 	 * external-image reservation around it as in the Lenok port.
-	 * Physical RAM size and bootloader fixups remain unverified.
+	 * Stock /proc/iomem confirms 512 MiB address span with a 13 MiB hole.
+	 * Preserve framebuffer and crash-log reservations during first tests.
 	 */
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x20000000>;
+	};
+
 	reserved-memory {
 		sbl_region: sbl@2f00000 {
 			reg = <0x02f00000 0x100000>;
@@ -44,6 +50,16 @@
 			no-map;
 		};
 
+		stock_framebuffer: framebuffer@4200000 {
+			reg = <0x04200000 0x00fa0000>;
+			no-map;
+		};
+
+		stock_crashlog: crashlog@1ff00000 {
+			reg = <0x1ff00000 0x100000>;
+			no-map;
+		};
+
 		adsp_region: adsp@3300000 {
 			reg = <0x03300000 0x900000>;
 			no-map;
@@ -51,16 +67,35 @@
 	};
 };
 
-/* USB-only debugging target. Keep disabled until PHY supplies and
- * VBUS detection are verified on Dory; RNDIS is not required.
+/* Stock PM8226 rail voltages. No charger limits or host VBUS changes.
+ * First test uses native ULPI session-valid detection; extcon omitted
+ * intentionally to avoid enabling the charger driver. Enumeration untested.
  */
+&rpm_requests {
+	regulators {
+		compatible = "qcom,rpm-pm8226-regulators";
+
+		pm8226_l10: l10 {
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+		};
+
+		pm8226_l20: l20 {
+			regulator-min-microvolt = <3075000>;
+			regulator-max-microvolt = <3075000>;
+		};
+	};
+};
+
 &usb {
 	dr_mode = "peripheral";
-	status = "disabled";
+	status = "okay";
 };
 
 &usb_hs_phy {
-	status = "disabled";
+	v1p8-supply = <&pm8226_l10>;
+	v3p3-supply = <&pm8226_l20>;
+	status = "okay";
 };
 
 /* Never inherit Lenok charger limits or enable its board GPIOs. */
