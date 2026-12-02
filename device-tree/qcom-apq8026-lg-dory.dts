@@ -7,8 +7,9 @@
  * Dory REV_11 observations: APQ8026, soc_id 199, rev 2.0;
  * Synaptics RMI4 on BLSP1 I2C5 @ 0x20, LIS3DSH on stock Linux bus 4 (BLSP1 QUP2) @ 0x1e,
  * NT35310 280x280 DSI command-mode LCD, KGSL @ 0xfdb00000.
- * Verify board ID, RAM carveouts and rails against stock REV_11 DT
- * before enabling peripherals or attempting any boot.
+ * Stock reference commit 04a77e80d63a6b792970c8567447f70d76ac7be4.
+ * Board ID and reserved-memory layout from stock REV_11 audit.
+ * Verify actual RAM map, USB PHY rails and boot header before boot.
  */
 
 /dts-v1/;
@@ -16,15 +17,38 @@
 #include "qcom-msm8226.dtsi"
 #include "pm8226.dtsi"
 
+/delete-node/ &adsp_region;
+
 / {
 	model = "LG G Watch W100 (Dory) - experimental";
 	compatible = "lg,dory", "qcom,apq8026";
 	chassis-type = "watch";
 
-	/* SoC identity from stock logs. Board ID intentionally omitted. */
+	/* Stock REV_11 board identity. */
+	qcom,board-id = <131 0x0b>;
 	qcom,msm-id = <199 0x20000>;
 
-	/* No guessed RAM ranges or board-specific carveouts. */
+	/* Stock memory-hole range: 0x02f00000 through 0x03bfffff.
+	 * Keep common SMEM at 0x03000000 (1 MiB), split the stock
+	 * external-image reservation around it as in the Lenok port.
+	 * Physical RAM size and bootloader fixups remain unverified.
+	 */
+	reserved-memory {
+		sbl_region: sbl@2f00000 {
+			reg = <0x02f00000 0x100000>;
+			no-map;
+		};
+
+		external_image_region: external-image@3100000 {
+			reg = <0x03100000 0x200000>;
+			no-map;
+		};
+
+		adsp_region: adsp@3300000 {
+			reg = <0x03300000 0x900000>;
+			no-map;
+		};
+	};
 };
 
 /* USB-only debugging target. Keep disabled until PHY supplies and
@@ -69,7 +93,9 @@
 		compatible = "syna,rmi4-i2c";
 		reg = <0x20>;
 		status = "disabled";
-		/* TODO: verified IRQ, reset, supplies, RMI functions. */
+		/* Stock IRQ GPIO17, reset GPIO16, VDD L28, VIO LVS1.
+		 * Keep disabled until regulator and pinctrl mappings are ready.
+		 */
 	};
 };
 
