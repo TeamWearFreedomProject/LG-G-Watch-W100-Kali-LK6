@@ -1,0 +1,153 @@
+name: Dory diagnostic boot image
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/dory-boot-image.yml'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends device-tree-compiler cpio
+      - name: Retrieve successful build artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p input out
+          get_artifact() {
+            local workflow="$1" name="$2" dest="$3" source="$4"
+            local row run sha
+            row="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" --branch main --status success --limit 1 --json databaseId,headSha --jq '.[0] | [.databaseId,.headSha] | @tsv')"
+            read -r run sha <<< "$row"
+            test -n "$run"
+            test -n "$sha"
+            git show "$sha:$source" | cmp - "$source"
+            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "input/$dest"
+            printf '%s %s %s\n' "$workflow" "$run" "$sha" >> out/input-runs.txt
+          }
+          get_artifact kernel-baseline.yml linux-6.18-armv7-reference-NOT-FOR-FLASH kernel .github/workflows/kernel-baseline.yml
+          get_artifact dory-dts.yml dory-dts-compile-only-NOT-FOR-FLASH dtb device-tree/qcom-apq8026-lg-dory.dts
+          get_artifact dory-early-initramfs.yml dory-early-initramfs-diagnostics ramdisk initramfs/init
+          (cd input/kernel && sha256sum -c SHA256SUMS)
+          (cd input/ramdisk && sha256sum -c SHA256SUMS)
+      - name: Validate kernel, board and early userspace
+        run: |
+          set -euo pipefail
+          config=input/kernel/kernel.config
+          for option in ARM_APPENDED_DTB ARM_ATAG_DTB_COMPAT BLK_DEV_INITRD RD_GZIP DEVTMPFS USB_GADGET USB_CHIPIDEA_UDC USB_CONFIGFS USB_CONFIGFS_F_FS; do
+            grep -Fx "CONFIG_${option}=y" "$config"
+          done
+          dtb=input/dtb/qcom-apq8026-lg-dory.dtb
+          test "$(fdtget -t s "$dtb" / compatible)" = "lg,dory qcom,apq8026"
+          test "$(fdtget -t x "$dtb" / qcom,board-id)" = "83 b"
+          test "$(fdtget -t x "$dtb" / memory@0 reg)" = "0 20000000"
+          dtc -I dtb -O dts -o out/dory.decoded.dts "$dtb"
+          gzip -t input/ramdisk/dory-early-initramfs.cpio.gz
+          gzip -dc input/ramdisk/dory-early-initramfs.cpio.gz | cpio -it > out/initramfs-files.txt
+          grep -Ex '(\./)?init' out/initramfs-files.txt
+      - name: Assemble legacy Android boot image
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, pathlib, struct
+
+          # Values observed in a known Dory AsteroidOS boot image.
+          PAGE = 2048
+          KADDR = 0x00008000
+          RADDR = 0x02000000
+          SADDR = 0x00f00000
+          TAGS = 0x01e00000
+          RAM_HOLE = 0x02f00000
+
+          z = pathlib.Path("input/kernel/zImage").read_bytes()
+          dtb = pathlib.Path("input/dtb/qcom-apq8026-lg-dory.dtb").read_bytes()
+          ramdisk = pathlib.Path("input/ramdisk/dory-early-initramfs.cpio.gz").read_bytes()
+
+          magic, start, end = struct.unpack_from("<III", z, 36)
+          assert magic == 0x016f2818, "Not an ARM zImage"
+          assert end > start and end-start == len(z), "zImage boundary differs from header; inspect before appending"
+          assert len(z) % 4 == 0, "Unaligned appended DTB"
+          assert struct.unpack_from(">I", dtb, 0)[0] == 0xd00dfeed, "Invalid FDT magic"
+          assert struct.unpack_from(">I", dtb, 4)[0] == len(dtb), "Unexpected DTB size"
+          kernel = z + dtb
+
+          assert KADDR + len(kernel) < TAGS, "Compressed kernel overlaps tags"
+          assert RADDR + len(ramdisk) < RAM_HOLE, "Ramdisk overlaps reserved memory"
+          symbols = {}
+          for line in pathlib.Path("input/kernel/System.map").read_text().splitlines():
+              fields = line.split()
+              if len(fields) == 3 and fields[2] in ("_text", "_stext", "_end"):
+                  symbols[fields[2]] = int(fields[0], 16)
+          base = symbols.get("_text", symbols.get("_stext"))
+          assert base is not None and "_end" in symbols
+          expanded = symbols["_end"] - base
+          assert 0 < expanded < TAGS-KADDR, "Estimated uncompressed kernel range overlaps tags"
+          # Not a proof of bootloader placement or decompressor scratch-space safety.
+
+          cmdline = b"androidboot.hardware=dory rdinit=/init loglevel=7"
+          digest = hashlib.sha1()
+          for item in (kernel, ramdisk, b""):
+              digest.update(item)
+              digest.update(struct.pack("<I", len(item)))
+          header = struct.pack(
+              "<8s10I16s512s32s1024s",
+              b"ANDROID!", len(kernel), KADDR, len(ramdisk), RADDR,
+              0, SADDR, TAGS, PAGE, 0, 0, b"dory", cmdline,
+              digest.digest().ljust(32, b"\0"), b""
+          )
+          def pad(data):
+              return data + b"\0" * ((-len(data)) % PAGE)
+
+          image = pad(header) + pad(kernel) + pad(ramdisk)
+          assert len(image) <= 22*1024*1024, "Image exceeds conservative size limit"
+          out = pathlib.Path("out")
+          path = out / "kali-dory-stage01-diagnostic-boot.img"
+          path.write_bytes(image)
+
+          check = path.read_bytes()
+          assert check[:8] == b"ANDROID!"
+          assert struct.unpack_from("<10I", check, 8) == (len(kernel), KADDR, len(ramdisk), RADDR, 0, SADDR, TAGS, PAGE, 0, 0)
+          assert check[PAGE:PAGE+len(kernel)] == kernel
+          offset = PAGE+len(pad(kernel))
+          assert check[offset:offset+len(ramdisk)] == ramdisk
+          assert check[576:596] == digest.digest()
+          report = {
+              "format": "legacy Android boot header, appended Dory DTB",
+              "kernel_address": hex(KADDR),
+              "ramdisk_address": hex(RADDR),
+              "tags_address": hex(TAGS),
+              "page_size": PAGE,
+              "zimage_bytes": len(z),
+              "dtb_bytes": len(dtb),
+              "ramdisk_bytes": len(ramdisk),
+              "estimated_uncompressed_kernel_bytes": expanded,
+              "image_bytes": len(image),
+              "sha256": hashlib.sha256(image).hexdigest(),
+              "hardware_verified": False,
+              "adb_enabled": False,
+          }
+          (out/"boot-report.json").write_text(json.dumps(report, indent=2)+"\n")
+          print(json.dumps(report, indent=2))
+          PY
+          (cd out && sha256sum *.img > SHA256SUMS)
+          printf '%s\n' 'Experimental diagnostic packaging only. No ADB service or GUI. No on-device boot validation. Do not flash; do not modify bootloader or the working Ubuntu Touch watch. Review boot-report.json before considering temporary boot.' > out/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kali-dory-stage01-diagnostic-boot-NOT-FOR-FLASH
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
