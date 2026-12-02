@@ -73,6 +73,9 @@ jobs:
             apt-get source android-platform-tools
             cd android-platform-tools-*/
             python3 /build/patch-adbd.py
+            # Older AOSP code relies on transitive integer type declarations.
+            export DEB_CXXFLAGS_MAINT_APPEND="-include stdint.h"
+            dpkg-buildflags --get CXXFLAGS
             dpkg-buildpackage -b -us -uc -j2
             cd /build
             set -- adbd_*_armhf.deb
