@@ -10,13 +10,13 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-user-static binfmt-support cpio xz-utils
+          sudo apt-get install -y qemu-user-static binfmt-support cpio xz-utils clang lld llvm ccache make dpkg-dev binutils
           sudo update-binfmts --enable qemu-arm
       - name: Download verified Stage 01 and Kali userspace
         env:
@@ -49,7 +49,14 @@ jobs:
           assert len(data) == 524 and struct.unpack_from("<I", data)[0] == 64, "Expected Android RSA public key"
           pathlib.Path("owner.pub").write_text(token + "\n")
           PY
-      - name: Rebuild ARMhf adbd from Kali source
+      - name: Restore native cross compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/dory-ccache
+          key: dory-armhf-clang-v1-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            dory-armhf-clang-v1-${{ runner.os }}-
+      - name: Prepare signed Kali ARMhf sysroot and sources
         run: |
           set -euo pipefail
           sudo cp /usr/bin/qemu-arm-static rootfs/usr/bin/
@@ -60,41 +67,54 @@ jobs:
           printf '%s\n' 'deb-src [signed-by=/usr/share/keyrings/kali-archive-keyring.gpg] https://archive.kali.org/kali kali-rolling main' | sudo tee rootfs/etc/apt/sources.list.d/dory-source.list >/dev/null
           printf '#!/bin/sh\nexit 101\n' | sudo tee rootfs/usr/sbin/policy-rc.d >/dev/null
           sudo chmod 755 rootfs/usr/sbin/policy-rc.d
-          sudo cp stage02/patch-adbd.py rootfs/build/
           sudo mount --bind /dev rootfs/dev
           sudo mount -t proc proc rootfs/proc
           trap 'sudo umount rootfs/proc; sudo umount rootfs/dev' EXIT
           sudo chroot rootfs /bin/sh -ec '
             export DEBIAN_FRONTEND=noninteractive
             apt-get update
-            apt-get install -y --no-install-recommends build-essential dpkg-dev python3
+            apt-get install -y --no-install-recommends build-essential dpkg-dev
             apt-get build-dep -y android-platform-tools
+            apt-get install -y --no-install-recommends adbd android-libbase-dev android-liblog-dev android-libcutils-dev
             cd /build
-            apt-get source android-platform-tools
-            cd android-platform-tools-*/
-            python3 /build/patch-adbd.py
-            # Build only the daemon and the dependencies declared by Debian.
-            # Keep the distro-installed runtime libraries; ensure their source version matches.
-            source_version=$(dpkg-parsechangelog -SVersion)
             installed_version=$(dpkg-query -W -f="\${source:Version}" adbd)
-            if [ "$source_version" != "$installed_version" ]; then
-              echo "ADB source/runtime version mismatch: $source_version vs $installed_version"
-              exit 1
-            fi
-            grep -E "^s/adbd:" debian/rules
-            grep -E "^override_dh_auto_configure-arch:" debian/rules
-            export DEB_BUILD_OPTIONS=parallel=2
-            # Debian rules overwrite MAINT_APPEND, so use the user flag supported by dpkg-buildflags.
-            export DEB_CXXFLAGS_APPEND="-include stdint.h -include limits.h"
-            make -f debian/rules override_dh_auto_configure-arch
-            make -f debian/rules s/adbd
-            test -x debian/out/system/adbd
-            readelf -h debian/out/system/adbd
-            install -m 755 debian/out/system/adbd /usr/bin/adbd
-            strip --strip-unneeded /usr/bin/adbd
-            ldd /usr/bin/adbd
-            /usr/bin/adbd --version
+            test -n "$installed_version"
+            apt-get source "android-platform-tools=$installed_version"
+            cd android-platform-tools-*/
+            test "$(dpkg-parsechangelog -SVersion)" = "$installed_version"
+            for proto in packages/modules/adb/proto packages/modules/adb/fastdeploy/proto; do
+              (cd "$proto" && find . -name "*.proto" -exec protoc --cpp_out=. {} +)
+            done
+            for pkg in adbd android-libbase android-liblog android-libcutils; do
+              test "$(dpkg-query -W -f="\${source:Version}" "$pkg")" = "$installed_version"
+            done
           '
+          sudo chown -R "$(id -u):$(id -g)" rootfs/build
+          # Absolute symlinks in a sysroot must resolve inside that sysroot on the host.
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          import os
+          root = Path("rootfs").resolve()
+          for top in (root / "usr/lib", root / "usr/include"):
+              for directory, dirs, files in os.walk(top, followlinks=False):
+                  for name in dirs + files:
+                      p = Path(directory) / name
+                      if p.is_symlink():
+                          target = os.readlink(p)
+                          if target.startswith("/"):
+                              p.unlink()
+                              p.symlink_to(os.path.relpath(root / target.lstrip("/"), p.parent))
+          PY
+      - name: Native x86_64 Clang cross build of ARMhf adbd
+        run: |
+          set -euo pipefail
+          set -- rootfs/build/android-platform-tools-*/
+          test "$#" = 1
+          bash stage02/cross-build.sh rootfs "$1"
+          sudo install -m 755 "$1/debian/out/system/adbd" rootfs/usr/bin/adbd
+          sudo chroot rootfs /usr/bin/ldd /usr/bin/adbd | tee out/adbd-cross-ldd.txt
+          ! grep -q 'not found' out/adbd-cross-ldd.txt
+          sudo chroot rootfs /usr/bin/adbd --version
       - name: Assemble RAM-only ADB initramfs
         run: |
           set -euo pipefail
