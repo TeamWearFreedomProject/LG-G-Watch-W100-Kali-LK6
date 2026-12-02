@@ -1,0 +1,53 @@
+#!/bin/sh
+# Temporary RAM-only bring-up. Fail closed if anything is missing.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root TMPDIR=/tmp
+umask 077
+mkdir -p /proc /sys /dev /run /tmp /root
+mount -t devtmpfs devtmpfs /dev || exec sleep infinity
+mount -t proc proc /proc || exec sleep infinity
+mount -t sysfs sysfs /sys || exec sleep infinity
+mount -t tmpfs tmpfs /run || exec sleep infinity
+log() { printf '%s\n' "kali-dory: $*" > /dev/kmsg; }
+halt_init() { log "$*"; while :; do sleep 60; done; }
+mkdir -p /dev/pts /dev/usb-ffs/adb /sys/kernel/config
+mount -t devpts devpts /dev/pts || halt_init "devpts failed"
+mount -t configfs configfs /sys/kernel/config || halt_init "configfs failed"
+[ -s /adb_keys ] || halt_init "No authorized host public key; USB ADB disabled"
+mkdir -p /data/misc/adb
+cp /adb_keys /data/misc/adb/adb_keys
+chmod 600 /data/misc/adb/adb_keys
+for i in $(seq 1 30); do
+    set -- /sys/class/udc/*
+    [ -e "$1" ] && break
+    sleep 1
+done
+[ -e "$1" ] || halt_init "UDC unavailable"
+[ "$#" = 1 ] || halt_init "Ambiguous UDC"
+udc=${1##*/}
+g=/sys/kernel/config/usb_gadget/dory
+mkdir -p "$g" || halt_init "gadget mkdir failed"
+# Development identifiers; Windows may require explicit driver matching.
+printf '0x1d6b' > "$g/idVendor" || halt_init "VID failed"
+printf '0x0104' > "$g/idProduct" || halt_init "PID failed"
+mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409" "$g/functions/ffs.adb" || halt_init "gadget setup failed"
+printf 'Team Wear Freedom Project' > "$g/strings/0x409/manufacturer"
+printf 'Dory Stage 02' > "$g/strings/0x409/product"
+printf 'ADB' > "$g/configs/c.1/strings/0x409/configuration"
+ln -s "$g/functions/ffs.adb" "$g/configs/c.1/ffs.adb" || halt_init "function link failed"
+mount -t functionfs adb /dev/usb-ffs/adb || halt_init "FunctionFS mount failed"
+# Patched daemon refuses all network listeners, requires host authentication.
+unset ADBD_PORT
+/usr/bin/adbd --device_banner=device &
+pid=$!
+for i in $(seq 1 30); do
+    kill -0 "$pid" 2>/dev/null || halt_init "adbd exited"
+    [ -e /dev/usb-ffs/adb/ep1 ] && [ -e /dev/usb-ffs/adb/ep2 ] && break
+    sleep 1
+done
+[ -e /dev/usb-ffs/adb/ep1 ] && [ -e /dev/usb-ffs/adb/ep2 ] || halt_init "ADB endpoints unavailable"
+printf '%s' "$udc" > "$g/UDC" || halt_init "UDC bind failed"
+log "Stage 02 USB gadget bound; host authentication required"
+wait "$pid"
+printf '\n' > "$g/UDC"
+halt_init "adbd exited; gadget unbound"
