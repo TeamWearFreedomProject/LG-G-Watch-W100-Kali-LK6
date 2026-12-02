@@ -1,0 +1,44 @@
+name: Dory DTS compile check
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'device-tree/**'
+      - '.github/workflows/dory-dts.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  dtb:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc device-tree-compiler curl xz-utils
+      - name: Verify Linux source
+        run: |
+          curl --fail --location --retry 3 -o linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.tar.xz
+          echo '9106a4605da9e31ff17659d958782b815f9591ab308d03b0ee21aad6c7dced4b  linux.tar.xz' | sha256sum -c -
+          tar -xf linux.tar.xz
+      - name: Compile board description
+        run: |
+          mkdir -p out
+          cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp \
+            -I linux-6.18/include -I linux-6.18/arch/arm/boot/dts/qcom \
+            device-tree/qcom-apq8026-lg-dory.dts > out/dory.preprocessed.dts
+          dtc -I dts -O dtb -o out/qcom-apq8026-lg-dory.dtb out/dory.preprocessed.dts
+          dtc -I dtb -O dts -o out/dory.decoded.dts out/qcom-apq8026-lg-dory.dtb
+          fdtget -t s out/qcom-apq8026-lg-dory.dtb / compatible
+          test "$(fdtget -t s out/qcom-apq8026-lg-dory.dtb / compatible)" = "lg,dory qcom,apq8026"
+          echo 'Compile-only prototype. NOT bootable. DO NOT FLASH.' > out/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dory-dts-compile-only-NOT-FOR-FLASH
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
