@@ -1,0 +1,55 @@
+name: Dory USB and boot evidence
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/dory-usb-evidence.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Fetch exact stock reference revision
+        run: |
+          set -euo pipefail
+          git init stock
+          git -C stock remote add origin https://android.googlesource.com/kernel/msm
+          git -C stock fetch --depth=1 origin 04a77e80d63a6b792970c8567447f70d76ac7be4
+          git -C stock checkout --detach FETCH_HEAD
+          test "$(git -C stock rev-parse HEAD)" = 04a77e80d63a6b792970c8567447f70d76ac7be4
+      - name: Collect SoC shared USB and regulator definitions
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          git -C stock rev-parse HEAD > out/source-commit.txt
+          for f in msm8226.dtsi msm8226-regulator.dtsi msm8226-memory.dtsi msm8226-w-memory.dtsi apq8026-v2.dtsi; do
+            p="stock/arch/arm/boot/dts/qcom/$f"
+            test -f "$p"
+            cp "$p" "out/$f"
+          done
+          git -C stock grep -n -E 'HSUSB_1p8-supply|HSUSB_3p3-supply|hsusb_vdd_dig-supply|pm8226_l10:|pm8226_l20:|pm8226_s1_corner:|usb_otg:|hsusb-otg-control|hsusb-otg-mode|no-set-vbus-power' -- arch/arm/boot/dts > out/usb-rail-evidence.txt
+          git -C stock ls-files arch/arm/configs | grep -Ei 'dory|platina|wear|8226' > out/config-candidates.txt || true
+          git -C stock grep -n -E 'CONFIG_(PHYS_OFFSET|AUTO_ZRELADDR|ARM_APPENDED_DTB|ARM_ATAG_DTB_COMPAT)' -- arch/arm/configs > out/boot-config-candidates.txt || true
+          grep -nE 'memory|memblock|reserve|reg =|include' out/msm8226-memory.dtsi out/msm8226-w-memory.dtsi out/apq8026-v2.dtsi > out/memory-evidence.txt
+          printf '%s\n' 'Source audit only. No flashable image. Stock boot header and actual bootloader RAM fixups are not inferred from these sources.' > out/README.txt
+      - name: Verify mainline reference source
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 -o linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.tar.xz
+          echo '9106a4605da9e31ff17659d958782b815f9591ab308d03b0ee21aad6c7dced4b  linux.tar.xz' | sha256sum -c -
+          tar -xf linux.tar.xz linux-6.18/arch/arm/boot/dts/qcom/qcom-apq8026-lg-lenok.dts linux-6.18/arch/arm/boot/dts/qcom/qcom-msm8226.dtsi linux-6.18/drivers/phy/qualcomm/phy-qcom-usb-hs.c linux-6.18/arch/arm/configs/qcom_defconfig
+          cp linux-6.18/arch/arm/boot/dts/qcom/qcom-apq8026-lg-lenok.dts out/mainline-lenok.dts
+          cp linux-6.18/arch/arm/boot/dts/qcom/qcom-msm8226.dtsi out/mainline-msm8226.dtsi
+          cp linux-6.18/drivers/phy/qualcomm/phy-qcom-usb-hs.c out/mainline-usb-phy.c
+          cp linux-6.18/arch/arm/configs/qcom_defconfig out/mainline-qcom_defconfig
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dory-usb-boot-evidence
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
