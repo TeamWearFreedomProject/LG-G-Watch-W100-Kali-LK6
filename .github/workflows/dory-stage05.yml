@@ -1,0 +1,95 @@
+name: Dory Stage 05 RAM Kali userspace
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  userspace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ARM emulation and archive tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static binfmt-support cpio xz-utils
+          sudo update-binfmts --enable qemu-arm
+      - name: Retrieve exact known boot and verified Kali base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p input/boot input/base input/probe rootfs probe out
+          gh run download 47039335936 --repo "$GITHUB_REPOSITORY" --name kali-dory-stage04b-development-NOT-FOR-FLASH --dir input/boot
+          gh run download 47039335936 --repo "$GITHUB_REPOSITORY" --name stage04b-daemon-input --dir input/probe
+          gh run download 46797663702 --repo "$GITHUB_REPOSITORY" --name kali-armhf-minimal-rootfs-NOT-FOR-FLASH --dir input/base
+          (cd input/boot && sha256sum -c SHA256SUMS)
+          (cd input/base && sha256sum -c SHA256SUMS)
+          (cd input/probe && sha256sum -c SHA256SUMS)
+          echo '0bcb52d4f605be4495d7907520cd811adcd0c2187591e52148822fa33d5eb73c  input/boot/kali-dory-stage04b-adb-rndis-NOT-FOR-FLASH.img' | sha256sum -c -
+          sudo tar --numeric-owner -xJf input/base/kali-armhf-minimal.tar.xz -C rootfs
+          gzip -dc input/probe/stage04b-initramfs.cpio.gz | (cd probe && sudo cpio -id --no-absolute-filenames)
+          sudo chroot probe /bin/busybox --list > out/stage04b-applets.txt
+          for a in tar gzip sha256sum mount umount chroot touch awk wc free; do grep -Fx "$a" out/stage04b-applets.txt; done
+          sh -n stage05/load.sh
+      - name: Add general-purpose signed Kali ARMhf packages
+        run: |
+          set -euo pipefail
+          test -s rootfs/usr/share/keyrings/kali-archive-keyring.gpg
+          sudo cp /usr/bin/qemu-arm-static rootfs/usr/bin/
+          sudo cp -L /etc/resolv.conf rootfs/etc/resolv.conf
+          printf '%s\n' 'deb [signed-by=/usr/share/keyrings/kali-archive-keyring.gpg] https://archive.kali.org/kali kali-rolling main' | sudo tee rootfs/etc/apt/sources.list >/dev/null
+          printf '#!/bin/sh\nexit 101\n' | sudo tee rootfs/usr/sbin/policy-rc.d >/dev/null
+          sudo chmod 755 rootfs/usr/sbin/policy-rc.d
+          sudo mount --bind /dev rootfs/dev
+          sudo mount -t proc proc rootfs/proc
+          trap 'sudo umount rootfs/proc; sudo umount rootfs/dev' EXIT
+          sudo chroot rootfs /bin/sh -ec '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y --no-install-recommends bash coreutils apt dpkg util-linux procps iproute2 python3 file less ca-certificates
+            apt-get purge -y adbd
+            dpkg --print-architecture | grep -x armhf
+            python3 -c "import os, json, sys; print(sys.version); print(json.dumps({\"arch\": os.uname().machine}))"
+            apt --version
+            apt-get clean
+          '
+          sudo chroot rootfs dpkg-query -W > out/packages.txt
+      - name: Package offline rootfs within memory limits
+        run: |
+          set -euo pipefail
+          sudo rm -rf rootfs/var/lib/apt/lists/*
+          sudo rm -f rootfs/usr/bin/qemu-arm-static rootfs/etc/resolv.conf rootfs/usr/sbin/policy-rc.d
+          sudo truncate -s 0 rootfs/etc/machine-id
+          kib="$(sudo du -sk rootfs | cut -f1)"
+          echo "Rootfs disk usage: $kib KiB"
+          test "$kib" -le 235520
+          sudo tar --format=gnu --numeric-owner --exclude='./dev/*' --exclude='./proc/*' --exclude='./sys/*' --exclude='./run/*' --exclude='./tmp/*' -C rootfs -czf out/stage05-rootfs.tar.gz .
+          sudo chown "$(id -u):$(id -g)" out/stage05-rootfs.tar.gz
+          test "$(stat -c %s out/stage05-rootfs.tar.gz)" -le 83886080
+          (cd out && sha256sum stage05-rootfs.tar.gz > stage05-rootfs.sha256)
+      - name: Verify actual Stage 04B BusyBox extraction and ARMhf tools
+        run: |
+          set -euo pipefail
+          sudo mkdir -p probe/test-root probe/tmp
+          sudo cp out/stage05-rootfs.tar.gz probe/tmp/
+          sudo chroot probe /bin/busybox tar -xzf /tmp/stage05-rootfs.tar.gz -C /test-root
+          sudo chroot probe/test-root /usr/bin/dpkg --print-architecture | grep -x armhf
+          sudo chroot probe/test-root /usr/bin/python3 -c 'import json,sys; print(json.dumps({"python":sys.version}))'
+          sudo chroot probe/test-root /usr/bin/apt --version
+          sudo chroot probe/test-root /bin/bash -c 'echo Bash OK'
+          sudo chroot probe /bin/busybox sh -n /init
+          cp input/boot/kali-dory-stage04b-adb-rndis-NOT-FOR-FLASH.img out/
+          cp stage05/load.sh out/stage05-load.sh
+          cp stage05/README.md out/README.md
+          (cd out && sha256sum *.img stage05-rootfs.tar.gz stage05-load.sh > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kali-dory-stage05-ram-userspace-NOT-FOR-FLASH
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
