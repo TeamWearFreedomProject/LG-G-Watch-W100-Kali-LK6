@@ -1,0 +1,286 @@
+name: Dory Stage 04B physical USB development and RNDIS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ARCH: arm
+      CROSS_COMPILE: arm-linux-gnueabihf-
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native ARM cross compiler and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf build-essential flex bison bc libssl-dev libelf-dev device-tree-compiler curl cpio xz-utils
+      - name: Retrieve verified kernel source and Stage 01 boot image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 -o linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.tar.xz
+          echo '9106a4605da9e31ff17659d958782b815f9591ab308d03b0ee21aad6c7dced4b  linux.tar.xz' | sha256sum -c -
+          tar -xf linux.tar.xz
+          mkdir -p input out
+          gh run download 46805714895 --repo "$GITHUB_REPOSITORY" --name kali-dory-stage01-diagnostic-boot-NOT-FOR-FLASH --dir input
+          (cd input && sha256sum -c SHA256SUMS)
+          echo 'b0cb14a0fd21ae5d85cd86a06b4fb0ca573ea3e8c69798089bb3e43ac8410ec9  input/kali-dory-stage01-diagnostic-boot.img' | sha256sum -c -
+      - name: Integrate Dory read-only presence provider
+        run: |
+          set -euo pipefail
+          cp stage03e/dory-usbin-monitor.c linux-6.18/drivers/extcon/
+          printf '\nobj-y += dory-usbin-monitor.o\n' >> linux-6.18/drivers/extcon/Makefile
+          cp device-tree/qcom-apq8026-lg-dory.dts linux-6.18/arch/arm/boot/dts/qcom/
+          cat >> linux-6.18/arch/arm/boot/dts/qcom/qcom-apq8026-lg-dory.dts <<'DTS'
+
+          /* Stage 03E: presence notification only. Leave SMBB disabled. */
+          &pm8226_0 {
+              dory_usbin: usb-vbus-detector@1310 {
+                  compatible = "lg,dory-usbin-monitor";
+                  reg = <0x1310>;
+              };
+          };
+
+          &usb {
+              extcon = <&dory_usbin>;
+          };
+
+          &usb_hs_phy {
+              extcon = <&dory_usbin>;
+          };
+          DTS
+          sh -n stage03e/init
+          python3 -m py_compile stage03e/repack.py
+      - name: Configure Linux 6.18
+        working-directory: linux-6.18
+        run: |
+          set -euo pipefail
+          make qcom_defconfig
+          scripts/config --enable EXTCON --enable MFD_SPMI_PMIC --enable REGMAP_SPMI --enable NAMESPACES --enable NET_NS --enable INET --enable USB_CONFIGFS_RNDIS
+          make olddefconfig
+          for option in EXTCON MFD_SPMI_PMIC REGMAP_SPMI ARM_APPENDED_DTB ARM_ATAG_DTB_COMPAT BLK_DEV_INITRD RD_GZIP DEVTMPFS USB_CHIPIDEA_UDC USB_CONFIGFS USB_CONFIGFS_ECM USB_CONFIGFS_RNDIS USB_CONFIGFS_F_FS NET_NS INET UNIX98_PTYS; do
+              grep -Fx "CONFIG_${option}=y" .config
+          done
+      - name: Cross compile kernel and Dory DTB only
+        working-directory: linux-6.18
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" zImage qcom/qcom-apq8026-lg-dory.dtb 2>&1 | tee ../out/kernel-build.log
+          grep -w dory_probe System.map
+          dtc -I dtb -O dts -o ../out/dory-stage03e-decoded.dts arch/arm/boot/dts/qcom/qcom-apq8026-lg-dory.dtb
+          cp .config ../out/kernel.config
+      - name: Validate DTB and build RAM-only probe
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          d = Path("out/dory-stage03e-decoded.dts").read_text()
+          provider = re.search(r'usb-vbus-detector@1310\s*\{([^}]+)\}', d).group(1)
+          assert 'compatible = "lg,dory-usbin-monitor";' in provider
+          phandle = re.search(r'phandle = <(0x[0-9a-f]+)>;', provider).group(1)
+          assert len(re.findall(r'extcon = <'+re.escape(phandle)+r'>;',d)) == 2
+          charger = d.split('charger@1000 {',1)[1].split('otg-vbus',1)[0]
+          assert 'status = "disabled";' in charger
+          assert 'dr_mode = "peripheral";' in d
+          print("Two extcon consumers, SMBB disabled, peripheral mode")
+          PY
+          python3 stage03e/repack.py
+          (cd out && sha256sum *.img > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage04b-kernel-input
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+  daemon:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user-static binfmt-support cpio xz-utils clang lld llvm ccache make dpkg-dev binutils
+          sudo update-binfmts --enable qemu-arm
+      - name: Download verified Stage 01 and Kali userspace
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p input/root out rootfs
+          get() {
+            local run
+            run="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$1" --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+            test -n "$run"
+            gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "$2" --dir "$3"
+          }
+          get dory-boot-prep.yml kali-armhf-minimal-rootfs-NOT-FOR-FLASH input/root
+          (cd input/root && sha256sum -c SHA256SUMS)
+          sudo tar --numeric-owner -xJf input/root/kali-armhf-minimal.tar.xz -C rootfs
+      - name: Restore native cross compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/dory-ccache
+          key: dory-armhf-clang21-v2-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            dory-armhf-clang21-v2-${{ runner.os }}-
+      - name: Prepare signed Kali ARMhf sysroot and sources
+        run: |
+          set -euo pipefail
+          sudo cp /usr/bin/qemu-arm-static rootfs/usr/bin/
+          sudo cp -L /etc/resolv.conf rootfs/etc/resolv.conf
+          sudo mkdir -p rootfs/build rootfs/etc/apt/sources.list.d
+          test -s rootfs/usr/share/keyrings/kali-archive-keyring.gpg
+          printf '%s\n' 'deb [signed-by=/usr/share/keyrings/kali-archive-keyring.gpg] https://archive.kali.org/kali kali-rolling main' | sudo tee rootfs/etc/apt/sources.list >/dev/null
+          printf '%s\n' 'deb-src [signed-by=/usr/share/keyrings/kali-archive-keyring.gpg] https://archive.kali.org/kali kali-rolling main' | sudo tee rootfs/etc/apt/sources.list.d/dory-source.list >/dev/null
+          printf '#!/bin/sh\nexit 101\n' | sudo tee rootfs/usr/sbin/policy-rc.d >/dev/null
+          sudo chmod 755 rootfs/usr/sbin/policy-rc.d
+          sudo mount --bind /dev rootfs/dev
+          sudo mount -t proc proc rootfs/proc
+          trap 'sudo umount rootfs/proc; sudo umount rootfs/dev' EXIT
+          sudo chroot rootfs /bin/sh -ec '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y --no-install-recommends build-essential dpkg-dev
+            apt-get build-dep -y android-platform-tools
+            apt-get install -y --no-install-recommends adbd android-libbase-dev android-liblog-dev android-libcutils-dev
+            cd /build
+            installed_version=$(dpkg-query -W -f="\${source:Version}" adbd)
+            test -n "$installed_version"
+            apt-get source "android-platform-tools=$installed_version"
+            cd android-platform-tools-*/
+            test "$(dpkg-parsechangelog -SVersion)" = "$installed_version"
+            for proto in packages/modules/adb/proto packages/modules/adb/fastdeploy/proto; do
+              (cd "$proto" && find . -name "*.proto" -exec protoc --cpp_out=. {} +)
+            done
+            for pkg in adbd android-libbase android-liblog android-libcutils; do
+              test "$(dpkg-query -W -f="\${source:Version}" "$pkg")" = "$installed_version"
+            done
+          '
+          sudo chown -R "$(id -u):$(id -g)" rootfs/build
+          # Absolute symlinks in a sysroot must resolve inside that sysroot on the host.
+          sudo python3 - <<'PY'
+          from pathlib import Path
+          import os
+          root = Path("rootfs").resolve()
+          for top in (root / "usr/lib", root / "usr/include"):
+              for directory, dirs, files in os.walk(top, followlinks=False):
+                  for name in dirs + files:
+                      p = Path(directory) / name
+                      if p.is_symlink():
+                          target = os.readlink(p)
+                          if target.startswith("/"):
+                              p.unlink()
+                              p.symlink_to(os.path.relpath(root / target.lstrip("/"), p.parent))
+          PY
+      - name: Native x86_64 Clang cross build of ARMhf adbd
+        run: |
+          set -euo pipefail
+          set -- rootfs/build/android-platform-tools-*/
+          test "$#" = 1
+          # Match the newer Kali C++ headers using a native amd64 Kali LLVM 21 toolchain.
+          docker build --platform linux/amd64 -t dory-cross-llvm21 - <<'DOCKER'
+          FROM kalilinux/kali-rolling
+          RUN apt-get update && apt-get install -y --no-install-recommends clang-21 lld-21 llvm-21 ccache make dpkg-dev binutils python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+          ENV PATH="/usr/lib/llvm-21/bin:$PATH"
+          DOCKER
+          mkdir -p "$HOME/.cache/dory-ccache"
+          docker run --rm --platform linux/amd64 --network none \
+            --user "$(id -u):$(id -g)" \
+            -v "$PWD:/work" -w /work \
+            -v "$HOME/.cache/dory-ccache:/ccache" \
+            -e HOME=/tmp -e CCACHE_DIR=/ccache \
+            dory-cross-llvm21 bash -ec 'clang --version; clang --version | grep -E "clang version 21\\."; bash stage04b/cross-build.sh rootfs "$1"' _ "$1"
+          sudo install -m 755 "$1/debian/out/system/adbd" rootfs/usr/bin/adbd
+          sudo chroot rootfs /usr/bin/ldd /usr/bin/adbd | tee out/adbd-cross-ldd.txt
+          ! grep -q 'not found' out/adbd-cross-ldd.txt
+          sudo chroot rootfs /usr/bin/adbd --version
+      - name: Save compiler cache even after failed compilation
+        if: always() && hashFiles('stage04b/cross-build.sh') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/dory-ccache
+          key: dory-armhf-clang21-v2-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Assemble RAM-only ADB initramfs
+        run: |
+          set -euo pipefail
+          mkdir -p stage/{bin,usr/bin,etc,dev,proc,sys,run,tmp,root,data} 
+          sudo install -m 755 rootfs/usr/bin/busybox stage/bin/busybox
+          sudo install -m 755 rootfs/usr/bin/adbd stage/usr/bin/adbd
+          sudo install -m 755 rootfs/usr/bin/bash stage/bin/bash
+          install -m 755 stage04b/init stage/init
+          for a in sh mount mkdir seq sleep uname cp chmod ln cat dmesg ls grep ps id free df find tr head tail; do
+            ln -s busybox "stage/bin/$a"
+          done
+          for binary in /usr/bin/adbd /usr/bin/busybox /usr/bin/bash; do
+            sudo chroot rootfs /usr/bin/ldd "$binary" | tee -a out/ldd.txt
+          done
+          ! grep -q 'not found' out/ldd.txt
+          awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) {print $i; break}}' out/ldd.txt | sort -u | while read -r p; do
+            sudo install -D -m 755 "rootfs$p" "stage$p"
+          done
+          sudo cp -L rootfs/etc/os-release stage/etc/os-release
+          printf 'root:x:0:0:root:/root:/bin/sh\n' > stage/etc/passwd
+          printf 'root:x:0:\n' > stage/etc/group
+          sudo mknod -m 600 stage/dev/console c 5 1
+          sudo mknod -m 666 stage/dev/null c 1 3
+          sudo chroot stage /bin/busybox sh -n /init
+          sudo chroot stage /bin/busybox --list > out/busybox-applets.txt
+          for applet in unshare nsenter ip true reboot; do grep -Fx "$applet" out/busybox-applets.txt; done
+          sudo chroot stage /usr/bin/adbd --version | tee out/adbd-version.txt
+          # No USB endpoint exists in this test chroot. A patched daemon must refuse startup.
+          if sudo timeout 8 chroot stage /usr/bin/adbd >out/no-usb-test.txt 2>&1; then
+            echo 'Unexpected daemon success without USB'; exit 1
+          else
+            rc=$?
+            test "$rc" = 1
+          fi
+          grep -F 'Dory requires FunctionFS USB' out/no-usb-test.txt
+          (cd stage && sudo find . -print0 | sort -z | sudo cpio --null -o -H newc --owner=0:0 | gzip -9n) > out/stage04b-initramfs.cpio.gz
+          gzip -t out/stage04b-initramfs.cpio.gz
+      - name: Checksum development ramdisk
+        run: (cd out && sha256sum stage04b-initramfs.cpio.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage04b-daemon-input
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    needs: [kernel, daemon]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage04b-kernel-input
+          path: input/kernel
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage04b-daemon-input
+          path: input/daemon
+      - name: Verify and assemble two RAM boot images
+        run: |
+          set -euo pipefail
+          (cd input/kernel && sha256sum -c SHA256SUMS.txt)
+          (cd input/daemon && sha256sum -c SHA256SUMS)
+          sh -n stage04b/init
+          python3 stage04b/repack.py
+          (cd out && sha256sum *.img > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kali-dory-stage04b-development-NOT-FOR-FLASH
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
