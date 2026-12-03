@@ -1,0 +1,68 @@
+name: Dory Stage 04 native USB ADB
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Retrieve exact successful Stage 03E and Stage 02 artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p input/e input/02 out
+          gh run download 47034027914 --repo "$GITHUB_REPOSITORY" --name dory-stage03e-pmic-usb-NOT-FOR-FLASH --dir input/e
+          gh run download 46826394384 --repo "$GITHUB_REPOSITORY" --name kali-dory-stage02-usb-adb-NOT-FOR-FLASH --dir input/02
+          (cd input/e && sha256sum -c SHA256SUMS.txt)
+          (cd input/02 && sha256sum -c SHA256SUMS)
+          for option in EXTCON USB_GADGET USB_CHIPIDEA_UDC USB_CONFIGFS USB_CONFIGFS_F_FS UNIX98_PTYS; do
+            grep -Fx "CONFIG_${option}=y" input/e/kernel.config
+          done
+      - name: Verify owner public key unchanged
+        env:
+          DORY_PUBLIC_KEY: ${{ secrets.DORY_ADB_PUBLIC_KEY }}
+        run: |
+          python3 - <<'PY'
+          import os, gzip, pathlib, base64, struct
+          secret = os.environ.get("DORY_PUBLIC_KEY", "").strip()
+          assert secret, "DORY_ADB_PUBLIC_KEY missing"
+          expected = base64.b64decode(secret.split()[0], validate=True)
+          raw = gzip.decompress(pathlib.Path("input/02/stage02-initramfs.cpio.gz").read_bytes())
+          pos = 0
+          matched = False
+          while pos < len(raw):
+              h = raw[pos:pos+110]
+              assert h[:6] == b"070701"
+              f = [int(h[6+i*8:14+i*8],16) for i in range(13)]
+              name = raw[pos+110:pos+110+f[11]-1]
+              start = (pos+110+f[11]+3)&~3
+              data = raw[start:start+f[6]]
+              pos = (start+f[6]+3)&~3
+              if name in (b"adb_keys",b"./adb_keys"):
+                  assert base64.b64decode(data.split()[0], validate=True) == expected, "Owner key changed since Stage 02"
+                  matched = True
+              if name == b"TRAILER!!!":
+                  break
+          assert matched
+          print("Existing Stage 02 public key matches configured owner key.")
+          PY
+      - name: Package Stage 04 (no compilation)
+        run: |
+          set -euo pipefail
+          sh -n stage04/init
+          python3 stage04/repack.py
+          (cd out && sha256sum *.img > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kali-dory-stage04-usb-adb-NOT-FOR-FLASH
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
