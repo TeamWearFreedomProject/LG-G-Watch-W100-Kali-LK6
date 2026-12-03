@@ -1,0 +1,110 @@
+#!/bin/sh
+# Stage 04B: opt-in physical USB development, RAM only; no ADB network exposure.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root TMPDIR=/tmp SHELL=/bin/sh
+umask 077
+forever() { while :; do sleep 10; done; }
+# Last-resort recovery even if init stalls. A successful shell can opt to stay up.
+( sleep 300; [ -f /run/stage04b.keep ] || /bin/busybox reboot -f ) &
+mkdir -p /proc /sys /dev /run /tmp /root
+early_fail() { sleep 15; /bin/busybox reboot -f; forever; }
+mount -t devtmpfs devtmpfs /dev || early_fail
+mount -t proc proc /proc || early_fail
+mount -t sysfs sysfs /sys || early_fail
+mount -t tmpfs tmpfs /run || early_fail
+now() { read -r u rest < /proc/uptime; printf '%s\n' "${u%%.*}"; }
+start=$(now)
+g=/sys/kernel/config/usb_gadget/dory
+log() { printf '%s\n' "dory-stage04b: $*" > /dev/kmsg; printf '%s\n' "$*" >> /run/stage04b.log; }
+fail() {
+    log "$1"
+    if [ -n "${pid:-}" ]; then kill "$pid" 2>/dev/null || :; fi
+    if [ -w "$g/UDC" ]; then printf '\n' > "$g/UDC" 2>/dev/null || :; fi
+    while [ "$(( $(now) - start ))" -lt "$2" ]; do sleep 1; done
+    /bin/busybox reboot -f
+    forever
+}
+mkdir -p /dev/pts /dev/usb-ffs/adb /sys/kernel/config || fail mkdir 25
+mount -t devpts devpts /dev/pts || fail devpts 25
+mount -t configfs configfs /sys/kernel/config || fail configfs 25
+# No host key in this explicitly selected development image.
+sample=
+for i in $(seq 1 20); do
+    set -- /sys/bus/platform/drivers/dory-usbin-monitor/*/sample
+    if [ "$#" = 1 ] && [ -r "$1" ]; then sample=$1; break; fi
+    sleep 1
+done
+[ -n "$sample" ] || fail pmic-provider-missing 65
+for i in $(seq 1 20); do
+    set -- /sys/class/udc/*
+    [ "$#" = 1 ] && [ -e "$1" ] && break
+    sleep 1
+done
+[ "$#" = 1 ] && [ -e "$1" ] || fail udc-missing 90
+udc=${1##*/}
+mkdir -p "$g" || fail gadget-setup 110
+printf '0x1d6b' > "$g/idVendor" || fail gadget-vid 110
+printf '0x0104' > "$g/idProduct" || fail gadget-pid 110
+printf '0x0410' > "$g/bcdDevice" || fail gadget-version 110
+mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409" "$g/functions/ffs.adb" || fail gadget-setup 110
+printf 'Team Wear Freedom Project' > "$g/strings/0x409/manufacturer"
+printf 'Dory Stage 04B USB development' > "$g/strings/0x409/product"
+printf 'DORY-STAGE04B' > "$g/strings/0x409/serialnumber"
+printf 'ADB only' > "$g/configs/c.1/strings/0x409/configuration"
+# Set up RNDIS before ADB to keep the RNDIS IAD at the first interface.
+if [ -f /stage04b-net ]; then
+    printf '0xef' > "$g/bDeviceClass" || fail rndis-class 115
+    printf '0x02' > "$g/bDeviceSubClass" || fail rndis-class 115
+    printf '0x01' > "$g/bDeviceProtocol" || fail rndis-class 115
+    printf '0x0411' > "$g/bcdDevice" || fail rndis-version 115
+    printf 'DORY-STAGE04B-NET' > "$g/strings/0x409/serialnumber"
+    printf 'RNDIS + ADB' > "$g/configs/c.1/strings/0x409/configuration"
+    f="$g/functions/rndis.usb0"
+    mkdir "$f" || fail rndis-create 115
+    printf '02:44:4f:52:59:02' > "$f/dev_addr" || fail rndis-mac 115
+    printf '02:44:4f:52:59:01' > "$f/host_addr" || fail rndis-mac 115
+    printf '1' > "$g/os_desc/use" || fail rndis-os-desc 115
+    printf '0xcd' > "$g/os_desc/b_vendor_code" || fail rndis-os-desc 115
+    printf 'MSFT100' > "$g/os_desc/qw_sign" || fail rndis-os-desc 115
+    printf 'RNDIS' > "$f/os_desc/interface.rndis/compatible_id" || fail rndis-os-desc 115
+    printf '5162001' > "$f/os_desc/interface.rndis/sub_compatible_id" || fail rndis-os-desc 115
+    ln -s "$g/configs/c.1" "$g/os_desc/c.1" || fail rndis-os-link 115
+    ln -s "$f" "$g/configs/c.1/rndis.usb0" || fail rndis-link 115
+fi
+ln -s "$g/functions/ffs.adb" "$g/configs/c.1/ffs.adb" || fail gadget-link 110
+mount -t functionfs adb /dev/usb-ffs/adb || fail functionfs 130
+unset ADBD_PORT
+# Isolate all daemon network sockets from the USB Ethernet interface.
+# Do not proceed if a new network namespace cannot be created.
+/bin/busybox unshare -n /bin/busybox true || fail netns-unavailable 145
+/bin/busybox unshare -n /usr/bin/adbd --device_banner=device >> /run/adbd.log 2>&1 &
+pid=$!
+for i in $(seq 1 30); do
+    kill -0 "$pid" 2>/dev/null || fail adbd-exit 160
+    [ -e /dev/usb-ffs/adb/ep1 ] && [ -e /dev/usb-ffs/adb/ep2 ] && break
+    sleep 1
+done
+[ -e /dev/usb-ffs/adb/ep1 ] && [ -e /dev/usb-ffs/adb/ep2 ] || fail no-endpoints 160
+printf '%s' "$udc" > "$g/UDC" || fail bind-failed 180
+# Only the init network namespace gets an address. No DHCP, gateway or forwarding.
+if [ -f /stage04b-net ]; then
+    read -r ifname < "$f/ifname" || fail rndis-ifname 190
+    [ -n "$ifname" ] || fail rndis-ifname 190
+    /bin/busybox ip link set "$ifname" up || fail rndis-link-up 190
+    /bin/busybox ip addr add 192.168.77.2/24 dev "$ifname" || fail rndis-address 190
+    printf '0' > /proc/sys/net/ipv4/ip_forward || fail forwarding 190
+    log "USB NET: $ifname 192.168.77.2/24; no gateway"
+fi
+log "gadget bound; physical USB development; adbd isolated from Ethernet"
+configured=0
+while :; do
+    kill -0 "$pid" 2>/dev/null || fail adbd-exit-after-bind 200
+    read -r state < "/sys/class/udc/$udc/state" || state=unknown
+    read -r val < "$sample" || val=unknown
+    printf 'USBIN=%s UDC=%s\n' "$val" "$state" > /run/stage04b-state
+    [ "$state" = configured ] && configured=1
+    if [ "$configured" = 0 ] && [ "$(( $(now) - start ))" -ge 210 ]; then
+        fail not-configured 240
+    fi
+    sleep 1
+done
