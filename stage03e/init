@@ -1,0 +1,65 @@
+#!/bin/sh
+# Stage 03E: measure real PMIC USB presence and USB enumeration; no ADB or storage.
+export PATH=/bin
+umask 077
+( /bin/busybox sleep 240; /bin/busybox reboot -f ) &
+forever() { while :; do sleep 10; done; }
+early_fail() { sleep 15; /bin/busybox reboot -f; forever; }
+mount -t devtmpfs devtmpfs /dev || early_fail
+mount -t proc proc /proc || early_fail
+mount -t sysfs sysfs /sys || early_fail
+now() { read -r u rest < /proc/uptime; printf '%s\n' "${u%%.*}"; }
+start=$(now)
+finish() {
+    printf '%s\n' "dory-stage03e: $1 at ${2}s" > /dev/kmsg
+    while [ "$(( $(now) - start ))" -lt "$2" ]; do sleep 1; done
+    /bin/busybox reboot -f
+    forever
+}
+mkdir -p /sys/kernel/config || finish configfs 25
+mount -t configfs configfs /sys/kernel/config || finish configfs 25
+sample=
+for i in $(seq 1 20); do
+    set -- /sys/bus/platform/drivers/dory-usbin-monitor/*/sample
+    if [ "$#" = 1 ] && [ -r "$1" ]; then sample=$1; break; fi
+    sleep 1
+done
+[ -n "$sample" ] || finish provider-missing 40
+valid=0
+present=0
+observe() {
+    read -r val < "$sample" || return 0
+    case "$val" in
+        0) valid=1;;
+        1) valid=1; present=1;;
+    esac
+}
+for i in $(seq 1 8); do observe; sleep 1; done
+[ "$valid" = 1 ] || finish pmic-read-failure 60
+for i in $(seq 1 20); do
+    observe
+    set -- /sys/class/udc/*
+    [ "$#" = 1 ] && [ -e "$1" ] && break
+    sleep 1
+done
+[ "$#" = 1 ] && [ -e "$1" ] || finish udc-missing 85
+udc=${1##*/}
+g=/sys/kernel/config/usb_gadget/dory-probe
+mkdir -p "$g" || finish gadget-config 105
+printf '0x1d6b' > "$g/idVendor" || finish gadget-config 105
+printf '0x0104' > "$g/idProduct" || finish gadget-config 105
+mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409" "$g/functions/ecm.usb0" || finish gadget-config 105
+printf 'Dory PMIC USB Probe E' > "$g/strings/0x409/product"
+printf 'Dory experimental' > "$g/strings/0x409/manufacturer"
+printf 'DORY-PROBE-E' > "$g/strings/0x409/serialnumber"
+printf 'Enumeration only' > "$g/configs/c.1/strings/0x409/configuration"
+/bin/busybox ln -s "$g/functions/ecm.usb0" "$g/configs/c.1/ecm.usb0" || finish gadget-config 105
+printf '%s' "$udc" > "$g/UDC" || finish udc-bind 125
+while [ "$(( $(now) - start ))" -lt 100 ]; do
+    observe
+    read -r state < "/sys/class/udc/$udc/state" || state=unknown
+    [ "$state" = configured ] && finish configured 210
+    sleep 1
+done
+[ "$present" = 1 ] && finish pmic-present-not-configured 180
+finish pmic-not-present 150
