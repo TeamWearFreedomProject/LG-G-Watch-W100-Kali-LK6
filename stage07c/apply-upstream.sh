@@ -57,8 +57,36 @@ allowed={"drivers/iommu/arm/Kconfig",
          "drivers/iommu/arm/arm-smmu/qcom_iommu.c"}
 assert paths and all(a==b and a in allowed for a,b in paths), paths
 PY
-    git -C linux-6.18 apply --check --verbose "$file.patch" 2>&1 | tee "$file.check.log"
-    git -C linux-6.18 apply --verbose "$file.patch" 2>&1 | tee "$file.apply.log"
+    candidate="$file.patch"
+    if [ "$n" = 5 ]; then
+        # 6.18 predates the runtime-PM wrapper around the probe-time FSR clear.
+        # Preserve the upstream guard, adapting only this known hunk.
+        python3 - "$file.patch" "$file.adapted.patch" <<'BACKPORT'
+import hashlib,sys
+from pathlib import Path
+p=Path(sys.argv[1])
+assert hashlib.sha256(p.read_bytes()).hexdigest()=="6c799c6011fbab03ae990e87527617106401978f0fa62a2f1c84a256d794f2a0"
+s=p.read_text()
+old='''-\tif (!ctx->secured_ctx) {
++\tif (!ctx->secured_ctx && !qcom_iommu->cfg) {
+ \t\tret = pm_runtime_resume_and_get(dev->parent);
+ \t\tif (ret)
+ \t\t\treturn ret;
+'''
+new='''-\tif (!ctx->secured_ctx)
++\tif (!ctx->secured_ctx && !qcom_iommu->cfg)
+ \t\tiommu_writel(ctx, ARM_SMMU_CB_FSR, iommu_readl(ctx, ARM_SMMU_CB_FSR));
+'''
+assert s.count(old)==1
+assert s.count('@@ -749,9 +773,10')==1
+s=s.replace(old,new).replace('@@ -749,9 +773,10','@@ -749,7 +773,8')
+assert hashlib.sha256(s.encode()).hexdigest()=="75334637b35f6df4f31a6314884cd5b6bb8807ef9211e5caf409287ed16cb67f"
+Path(sys.argv[2]).write_text(s)
+BACKPORT
+        candidate="$file.adapted.patch"
+    fi
+    git -C linux-6.18 apply --check --verbose "$candidate" 2>&1 | tee "$file.check.log"
+    git -C linux-6.18 apply --verbose "$candidate" 2>&1 | tee "$file.apply.log"
 done
 (cd "$audit" && sha256sum *.eml *.patch > SHA256SUMS)
 echo "Common patches 02-10 applied to Linux 6.18" | tee "$audit/result.txt"
