@@ -1,0 +1,149 @@
+name: Dory Stage 07E OCMEM and firmware diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ARCH: arm
+      CROSS_COMPILE: arm-linux-gnueabihf-
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native ARM cross compiler and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf build-essential flex bison bc libssl-dev libelf-dev device-tree-compiler curl cpio xz-utils
+      - name: Retrieve verified kernel source and Stage 01 boot image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 -o linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.tar.xz
+          echo '9106a4605da9e31ff17659d958782b815f9591ab308d03b0ee21aad6c7dced4b  linux.tar.xz' | sha256sum -c -
+          tar -xf linux.tar.xz
+          mkdir -p input input/auth out
+          gh run download 46805714895 --repo "$GITHUB_REPOSITORY" --name kali-dory-stage01-diagnostic-boot-NOT-FOR-FLASH --dir input
+          (cd input && sha256sum -c SHA256SUMS)
+          gh run download 47037730823 --repo "$GITHUB_REPOSITORY" --name kali-dory-stage04-usb-adb-NOT-FOR-FLASH --dir input/auth
+          (cd input/auth && sha256sum -c SHA256SUMS)
+          echo 'b0cb14a0fd21ae5d85cd86a06b4fb0ca573ea3e8c69798089bb3e43ac8410ec9  input/kali-dory-stage01-diagnostic-boot.img' | sha256sum -c -
+      - name: Integrate Dory read-only presence provider
+        run: |
+          set -euo pipefail
+          cp stage03e/dory-usbin-monitor.c linux-6.18/drivers/extcon/
+          printf '\nobj-y += dory-usbin-monitor.o\n' >> linux-6.18/drivers/extcon/Makefile
+          cp device-tree/qcom-apq8026-lg-dory.dts linux-6.18/arch/arm/boot/dts/qcom/
+          cat >> linux-6.18/arch/arm/boot/dts/qcom/qcom-apq8026-lg-dory.dts <<'DTS'
+
+          /* Stage 03E: presence notification only. Leave SMBB disabled. */
+          &pm8226_0 {
+              dory_usbin: usb-vbus-detector@1310 {
+                  compatible = "lg,dory-usbin-monitor";
+                  reg = <0x1310>;
+              };
+          };
+
+          &usb {
+              extcon = <&dory_usbin>;
+          };
+
+          &usb_hs_phy {
+              extcon = <&dory_usbin>;
+          };
+          DTS
+          python3 stage06/prepare.py
+          python3 stage07a/prepare.py
+          python3 stage07b/diagnose.py
+          sh -n stage03e/init
+          python3 -m py_compile stage03e/repack.py
+      - name: Collect stock GPU and IOMMU source evidence
+        run: |
+          set -euo pipefail
+          git init stock
+          git -C stock remote add origin https://android.googlesource.com/kernel/msm
+          git -C stock fetch --depth=1 origin android-msm-dory-3.10-kitkat-wear
+          git -C stock checkout --detach FETCH_HEAD
+          test "$(git -C stock rev-parse HEAD)" = 04a77e80d63a6b792970c8567447f70d76ac7be4
+          mkdir -p out/stock-reference
+          for name in msm8226-gpu.dtsi msm8226-iommu.dtsi msm8226-iommu-domains.dtsi msm8226-mdss.dtsi msm-iommu-v1.dtsi; do
+            cp "stock/arch/arm/boot/dts/qcom/$name" out/stock-reference/
+          done
+          git -C stock rev-parse HEAD > out/stock-reference/source-commit.txt
+      - name: Apply upstream common IOMMU changes and derive Dory instance
+        run: |
+          set -euo pipefail
+          bash stage07c/apply-upstream.sh
+          python3 stage07c/prepare.py
+          python3 stage07d/prepare.py
+          python3 stage07e/prepare.py
+      - name: Configure Linux 6.18
+        working-directory: linux-6.18
+        run: |
+          set -euo pipefail
+          make qcom_defconfig
+          scripts/config --enable EXTCON --enable MFD_SPMI_PMIC --enable REGMAP_SPMI --enable NAMESPACES --enable NET_NS --enable INET --enable USB_CONFIGFS_RNDIS --enable MMC --enable MMC_BLOCK --enable MMC_SDHCI --enable MMC_SDHCI_PLTFM --enable MMC_SDHCI_MSM --enable PARTITION_ADVANCED --enable EFI_PARTITION --set-val MMC_BLOCK_MINORS 32 --enable DRM --enable DRM_MSM --enable DRM_MSM_MDP5 --enable DRM_MSM_DSI --enable DRM_MSM_DSI_28NM_PHY --enable QCOM_OCMEM --enable MSM_IOMMU --enable QCOM_IOMMU --enable IOMMU_IO_PGTABLE_ARMV7S --enable DEBUG_FS --enable PM_DEVFREQ --enable DEVFREQ_GOV_SIMPLE_ONDEMAND --disable DRM_MSM_MDP4 --disable DRM_MSM_DPU --disable DRM_MSM_DP --disable DRM_MSM_HDMI
+          make olddefconfig
+          for option in EXTCON MFD_SPMI_PMIC REGMAP_SPMI ARM_APPENDED_DTB ARM_ATAG_DTB_COMPAT BLK_DEV_INITRD RD_GZIP DEVTMPFS USB_CHIPIDEA_UDC USB_CONFIGFS USB_CONFIGFS_ECM USB_CONFIGFS_RNDIS USB_CONFIGFS_F_FS NET_NS INET UNIX98_PTYS MMC MMC_BLOCK MMC_SDHCI MMC_SDHCI_PLTFM MMC_SDHCI_MSM EFI_PARTITION DRM DRM_MSM DRM_MSM_MDP5 DRM_MSM_DSI DRM_MSM_DSI_28NM_PHY QCOM_OCMEM MSM_IOMMU QCOM_IOMMU IOMMU_IO_PGTABLE_ARMV7S ARM_DMA_USE_IOMMU DEBUG_FS PM_DEVFREQ DEVFREQ_GOV_SIMPLE_ONDEMAND; do
+              grep -Fx "CONFIG_${option}=y" .config
+          done
+      - name: Cross compile kernel and Dory DTB only
+        working-directory: linux-6.18
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" zImage qcom/qcom-apq8026-lg-dory.dtb 2>&1 | tee ../out/kernel-build.log
+          grep -w dory_probe System.map
+          dtc -I dtb -O dts -o ../out/dory-stage03e-decoded.dts arch/arm/boot/dts/qcom/qcom-apq8026-lg-dory.dtb
+          cp .config ../out/kernel.config
+      - name: Validate DTB and build RAM-only probe
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          d = Path("out/dory-stage03e-decoded.dts").read_text()
+          provider = re.search(r'usb-vbus-detector@1310\s*\{([^}]+)\}', d).group(1)
+          assert 'compatible = "lg,dory-usbin-monitor";' in provider
+          phandle = re.search(r'phandle = <(0x[0-9a-f]+)>;', provider).group(1)
+          assert len(re.findall(r'extcon = <'+re.escape(phandle)+r'>;',d)) == 2
+          charger = d.split('charger@1000 {',1)[1].split('otg-vbus',1)[0]
+          assert 'status = "disabled";' in charger
+          assert 'dr_mode = "peripheral";' in d
+          print("Two extcon consumers, SMBB disabled, peripheral mode")
+          PY
+          python3 stage03e/repack.py
+          python3 stage06/repack.py
+          python3 stage07a/finalize.py
+          python3 stage07b/finalize.py
+          python3 stage07c/finalize.py
+          python3 stage07d/finalize.py
+          python3 stage07e/finalize.py
+          (cd out && sha256sum *.img > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kali-dory-stage07e-ocmem-fw-diag-NOT-FOR-FLASH
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload patch audit even when backport or build fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage07e-backport-audit
+          path: |
+            out/patch-audit/
+            out/stock-reference/
+            out/iommu-evidence.json
+            out/stage07d-arm-dma.diff
+            out/stage07e-ocmem.diff
+            out/kernel.config
+            out/kernel-build.log
+          if-no-files-found: warn
+          retention-days: 14
