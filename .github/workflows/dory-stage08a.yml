@@ -19,7 +19,7 @@ jobs:
       - name: Install native ARM cross compiler and packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf build-essential flex bison bc libssl-dev libelf-dev device-tree-compiler curl cpio xz-utils
+          sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross rsync binutils-arm-linux-gnueabihf build-essential flex bison bc libssl-dev libelf-dev device-tree-compiler curl cpio xz-utils
       - name: Retrieve verified kernel source and Stage 01 boot image
         env:
           GH_TOKEN: ${{ github.token }}
@@ -159,5 +159,48 @@ jobs:
             out/stage08a-metadata.diff
             out/kernel.config
             out/kernel-build.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  mesa-plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ARM emulation and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static binfmt-support xz-utils
+          sudo update-binfmts --enable qemu-arm
+      - name: Audit signed Kali ARMhf graphics packages without installing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p input/base rootfs mesa-audit
+          gh run download 46797663702 --repo "$GITHUB_REPOSITORY" --name kali-armhf-minimal-rootfs-NOT-FOR-FLASH --dir input/base
+          (cd input/base && sha256sum -c SHA256SUMS)
+          sudo tar --numeric-owner -xJf input/base/kali-armhf-minimal.tar.xz -C rootfs
+          test -s rootfs/usr/share/keyrings/kali-archive-keyring.gpg
+          sudo cp /usr/bin/qemu-arm-static rootfs/usr/bin/
+          sudo cp -L /etc/resolv.conf rootfs/etc/resolv.conf
+          printf '%s\n' 'deb [signed-by=/usr/share/keyrings/kali-archive-keyring.gpg] https://archive.kali.org/kali kali-rolling main' | sudo tee rootfs/etc/apt/sources.list >/dev/null
+          sudo mount --bind /dev rootfs/dev
+          sudo mount -t proc proc rootfs/proc
+          trap 'sudo umount rootfs/proc; sudo umount rootfs/dev' EXIT
+          sudo chroot rootfs /bin/sh -ec '
+            export LC_ALL=C
+            dpkg --print-architecture | grep -x armhf
+            apt-get update
+            apt-cache policy libdrm2 libdrm-freedreno1 libgbm1 libegl-mesa0 libgles2 libgl1-mesa-dri
+            apt-get -s --no-install-recommends install libdrm2 libdrm-freedreno1 libgbm1 libegl-mesa0 libgles2 libgl1-mesa-dri
+            apt-get --print-uris --yes --no-install-recommends install libdrm2 libdrm-freedreno1 libgbm1 libegl-mesa0 libgles2 libgl1-mesa-dri
+          ' 2>&1 | tee mesa-audit/package-plan.txt
+          echo "Package availability and dependency plan only; actual Freedreno support and runtime footprint unverified." > mesa-audit/README.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage08a-kali-mesa-package-plan
+          path: mesa-audit/
           if-no-files-found: warn
           retention-days: 14
