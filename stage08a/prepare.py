@@ -58,5 +58,51 @@ static const struct drm_ioctl_desc stage08a_ioctls[] = {
 
 '''+marker+tail
 edit("msm_drv.c",drv)
+# Dory A305B requires the SRAM supplier. Check before msm_gpu_probe()
+# transfers ARM DMA ownership or allocates any GPU resources.
+def wait_ocmem(s):
+    s=once(s,'#include "adreno_gpu.h"\n',
+           '#include <linux/of_platform.h>\n#include "adreno_gpu.h"\n')
+    a="static int adreno_probe(struct platform_device *pdev)\n{\n"
+    b='''static int adreno_probe(struct platform_device *pdev)
+{
+	if (of_machine_is_compatible("lg,dory")) {
+		struct device_node *sram, *parent;
+		struct platform_device *supplier;
+		bool ready;
+
+		sram = of_parse_phandle(pdev->dev.of_node, "sram", 0);
+		if (!sram)
+			return dev_err_probe(&pdev->dev, -EINVAL,
+					     "Stage08A: missing SRAM phandle\\n");
+		parent = of_get_parent(sram);
+		of_node_put(sram);
+		if (!parent)
+			return -EINVAL;
+		supplier = of_find_device_by_node(parent);
+		of_node_put(parent);
+		if (!supplier)
+			return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+					     "Stage08A: waiting for OCMEM device\\n");
+		ready = !!platform_get_drvdata(supplier);
+		put_device(&supplier->dev);
+		if (!ready)
+			return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+					     "Stage08A: waiting for OCMEM provider\\n");
+		dev_info(&pdev->dev, "Stage08A: OCMEM provider ready before GPU probe\\n");
+	}
+'''
+    return once(s,a,b)
+edit("adreno/adreno_device.c",wait_ocmem)
+def report_ocmem(s):
+    a='''		ret = adreno_gpu_ocmem_init(&adreno_gpu->base.pdev->dev,
+					    adreno_gpu, &a3xx_gpu->ocmem);
+		if (ret)
+			goto fail;
+'''
+    return once(s,a,a+'''		dev_info(&pdev->dev, "Stage08A: OCMEM allocation %s\\n",
+			 a3xx_gpu->ocmem.hdl ? "present" : "missing");
+''')
+edit("adreno/a3xx_gpu.c",report_ocmem)
 Path("out/stage08a-metadata.diff").write_text("".join(diff))
 print("Stage08A: retain successful init and suspend; headless GPU driver exports metadata GET_PARAM only.")
