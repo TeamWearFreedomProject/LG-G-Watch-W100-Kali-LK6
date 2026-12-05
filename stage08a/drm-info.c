@@ -25,7 +25,7 @@ int main(void)
         {MSM_PARAM_SUSPENDS, "SUSPENDS"},
     };
     int fd, failed = 0;
-    uint64_t gpu_id = 0, max_freq = 0;
+    uint64_t gpu_id = 0, chip_id = 0, max_freq = 0, gmem = 0;
     fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
     if (fd < 0) { perror("render node open"); return 1; }
     if (ioctl(fd, DRM_IOCTL_VERSION, &version) < 0) {
@@ -44,9 +44,15 @@ int main(void)
                (uint64_t)p.value,(uint64_t)p.value);
         if (p.param==MSM_PARAM_GPU_ID) gpu_id=p.value;
         if (p.param==MSM_PARAM_MAX_FREQ) max_freq=p.value;
+        if (p.param==MSM_PARAM_CHIP_ID) chip_id=p.value;
+        if (p.param==MSM_PARAM_GMEM_SIZE) gmem=p.value;
     }
     close(fd);
-    if (gpu_id != 305 || max_freq != 450000000ULL) {
+    printf("CHIP_ID_LOW32=0x%08" PRIx32 "\n", (uint32_t)chip_id);
+    printf("SPEED_BIN=0x%04" PRIx32 "\n", (uint32_t)((chip_id >> 32) & 0xffff));
+    /* A305B has no legacy revn in Linux 6.18 a3xx_catalog.c. */
+    if (gpu_id != 0 || (uint32_t)chip_id != 0x03000512U ||
+        gmem != 131072ULL || max_freq != 450000000ULL) {
         puts("Unexpected identity or configured maximum clock");
         failed=1;
     }
