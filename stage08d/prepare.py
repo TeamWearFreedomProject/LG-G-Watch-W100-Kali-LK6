@@ -62,6 +62,7 @@ def board(s):
         compatible = "lg,dory-nt35310";
         reg = <0>;
         reset-gpios = <&tlmm 25 1>;
+        backlight = <&dory_backlight>;
         port {
             dory_panel_in: endpoint {
                 remote-endpoint = <&mdss_dsi0_out>;
@@ -72,6 +73,14 @@ def board(s):
     s+='''
 &mdss_dsi0_out {
     remote-endpoint = <&dory_panel_in>;
+};
+&blsp1_i2c3 {
+    status = "okay";
+    dory_backlight: backlight@38 {
+        compatible = "lg,dory-lm3530";
+        reg = <0x38>;
+        enable-gpios = <&tlmm 108 0>;
+    };
 };
 &rpm_requests {
     regulators {
@@ -94,6 +103,11 @@ assert 'qcom,platform-te-gpio = <&msmgpio 24 0>;' in common
 assert 'vdd-supply = <&pm8226_l18>;' in panel
 assert 'qcom,mdss-dsi-on-command-state = "dsi_hs_mode";' in panel
 assert 'qcom,mdss-dsi-reset-sequence = <1 10>, <0 10>, <1 10>;' in panel
+rev11=(stock/"apq8026-dory-rev-11.dts").read_text()
+rev10=(stock/"apq8026-dory/apq8026-dory-rev-10.dtsi").read_text()
+assert '#include "apq8026-dory/apq8026-dory-rev-10.dtsi"' in rev11
+assert 'lm3530,en_gpio = <&msmgpio 108 0x00>;' in rev10
+assert all(x in panel for x in ('lm3530,max_current = /bits/ 8 <0x02>;', 'lm3530,default_brt = /bits/ 8 <0x10>;', 'lm3530,max_brt = /bits/ 8 <0x60>;', 'lm3530,linear_map = /bits/ 8 <1>;', 'lm3530,no_regulator;'))
 edit("arch/arm/boot/dts/qcom/qcom-apq8026-lg-dory.dts",board)
 # Export stock packets as source, preserving exact packet data type and delays.
 e=json.loads((out/"stage08d1-display-evidence.json").read_text())
@@ -111,6 +125,9 @@ pp=base/"drivers/gpu/drm/panel"
 (pp/"dory-nt35310-seq.h").write_text("\n".join(lines)+"\n")
 (pp/"panel-dory-nt35310.c").write_text(Path("stage08d/panel.c").read_text())
 with (pp/"Makefile").open("a") as f: f.write("\nobj-y += panel-dory-nt35310.o\n")
+bl=base/"drivers/video/backlight"
+(bl/"dory-lm3530.c").write_text(Path("stage08d/backlight.c").read_text())
+with (bl/"Makefile").open("a") as f: f.write("\nobj-y += dory-lm3530.o\n")
 # Prevent the kernel client from automatically enabling panel/scanout.
 edit("drivers/gpu/drm/msm/msm_kms.c",lambda s:once(s,"\tdrm_client_setup(ddev, NULL);",
     '\tif (!of_machine_is_compatible("lg,dory"))\n\t\tdrm_client_setup(ddev, NULL);'))
