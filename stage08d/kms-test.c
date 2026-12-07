@@ -44,6 +44,7 @@ int main(int argc,char **argv)
     if(!res.count_connectors||res.count_connectors>16||!res.count_crtcs||res.count_crtcs>16){puts("STAGE08D=FAIL: resources");return 1;}
     uint32_t connectors[16]={0},crtcs[16]={0};
     res.connector_id_ptr=P(connectors);res.crtc_id_ptr=P(crtcs);
+    res.count_fbs=0;res.count_encoders=0;
     check(ioctl(fd,DRM_IOCTL_MODE_GETRESOURCES,&res),"GETRESOURCES2");
     if(res.count_connectors>16||res.count_crtcs>16)return 1;
     uint32_t conn=0,crtc=0;
