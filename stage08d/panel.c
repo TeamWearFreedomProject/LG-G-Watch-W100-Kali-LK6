@@ -79,6 +79,8 @@ static int dory_probe(struct mipi_dsi_device *dsi)
 	p->reset=devm_gpiod_get(dev,"reset",GPIOD_ASIS);
 	if(IS_ERR(p->reset)) return dev_err_probe(dev,PTR_ERR(p->reset),"reset GPIO\n");
 	if(!dsi->host->ops||!dsi->host->ops->transfer) return -ENODEV;
+	ret=drm_panel_of_backlight(&p->panel);
+	if(ret) return ret;
 	p->panel.prepare_prev_first=true;
 	dsi->lanes=1; dsi->format=MIPI_DSI_FMT_RGB888; dsi->mode_flags=0;
 	mipi_dsi_set_drvdata(dsi,p);
