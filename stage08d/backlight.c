@@ -76,7 +76,7 @@ static void dory_bl_remove(struct i2c_client *client)
 }
 static const struct of_device_id match[]={ {.compatible="lg,dory-lm3530"},{} };
 MODULE_DEVICE_TABLE(of,match);
-static struct i2c_driver driver={.probe=dory_bl_probe,.remove=dory_bl_remove,
+static struct i2c_driver dory_lm3530_driver={.probe=dory_bl_probe,.remove=dory_bl_remove,
 	.driver={.name="dory-lm3530",.of_match_table=match}};
-module_i2c_driver(driver);
+module_i2c_driver(dory_lm3530_driver);
 MODULE_LICENSE("GPL");
