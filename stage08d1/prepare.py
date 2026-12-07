@@ -96,13 +96,15 @@ def board(s):
 edit(dts,board)
 p=base/"drivers/gpu/drm/msm/dsi/phy/dsi_phy.c"
 def phy(s):
-    a='''	if (ret)
+    # Linux 6.18 includes a literal C newline escape in dev_err_probe.
+    a=r'''	if (ret)
 		return dev_err_probe(dev, ret,
-				     "Failed to register clk provider");
+				     "Failed to register clk provider\n");
 
 	return 0;
 }'''
-    return once(s,a,a.replace("\n\treturn 0;","\n\tdev_info(dev, \"Stage08D1: DSI PHY clock provider registered\\\\n\");\n\treturn 0;"))
+    b=a.replace("\n\treturn 0;", '\n\tdev_info(dev, "Stage08D1: DSI PHY clock provider registered\\n");\n\treturn 0;')
+    return once(s,a,b)
 edit(p,phy)
 (out/"stage08d1-display.diff").write_text("".join(diff))
 print("Stage08D1: MDSS parent and 28nm PHY provider only; no scanout.")
