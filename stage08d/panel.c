@@ -97,6 +97,6 @@ static void dory_remove(struct mipi_dsi_device *dsi)
 }
 static const struct of_device_id match[]={ {.compatible="lg,dory-nt35310"},{} };
 MODULE_DEVICE_TABLE(of,match);
-static struct mipi_dsi_driver driver={.probe=dory_probe,.remove=dory_remove,.driver={.name="dory-nt35310",.of_match_table=match}};
-module_mipi_dsi_driver(driver);
+static struct mipi_dsi_driver dory_nt35310_driver={.probe=dory_probe,.remove=dory_remove,.driver={.name="dory-nt35310",.of_match_table=match}};
+module_mipi_dsi_driver(dory_nt35310_driver);
 MODULE_LICENSE("GPL");
