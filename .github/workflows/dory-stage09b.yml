@@ -1,0 +1,67 @@
+name: Dory Stage 09B persistent Kali ext4 image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  rootfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ext4 and SquashFS tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends e2fsprogs squashfs-tools gzip
+      - name: Retrieve previously built Kali ARMhf Mesa rootfs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p input out
+          gh run download 47722245033 --repo "$GITHUB_REPOSITORY" --name stage08c-kali-gfx-RAM-ONLY --dir input
+          (cd input && sha256sum -c stage08c-kali-gfx.sha256)
+          sudo unsquashfs -d rootfs input/stage08c-kali-gfx.squashfs
+          grep -Fx 'ID=kali' rootfs/etc/os-release
+          test -x rootfs/usr/bin/dpkg
+          test -x rootfs/usr/bin/bash
+          test -x rootfs/usr/local/bin/dory-egl-clear
+          file rootfs/usr/bin/bash | grep -F 'ARM'
+          sudo mkdir -p rootfs/dev rootfs/proc rootfs/sys rootfs/run rootfs/tmp
+          sudo chmod 1777 rootfs/tmp
+          sudo truncate -s 0 rootfs/etc/machine-id
+          sudo rm -f rootfs/var/lib/dory/stage09b-marker
+      - name: Build exactly sized ext4 filesystem offline
+        run: |
+          set -euo pipefail
+          bytes=$((6365184 * 512))
+          test "$bytes" = 3258974208
+          truncate -s "$bytes" dory-kali-userdata.ext4
+          sudo mke2fs -F -t ext4 -b 4096 -m 0 -L DORY_KALI -O ^orphan_file,^metadata_csum_seed -E lazy_itable_init=0,lazy_journal_init=0 -d rootfs dory-kali-userdata.ext4
+          sudo e2fsck -fn dory-kali-userdata.ext4
+          test "$(stat -c %s dory-kali-userdata.ext4)" = "$bytes"
+          sudo dumpe2fs -h dory-kali-userdata.ext4 > out/filesystem-info.txt
+          sudo debugfs -R 'cat /etc/os-release' dory-kali-userdata.ext4 2>/dev/null | grep -Fx 'ID=kali'
+          raw=$(sha256sum dory-kali-userdata.ext4)
+          gzip -6 -c dory-kali-userdata.ext4 > out/dory-kali-userdata.ext4.gz
+          test "$(stat -c %s out/dory-kali-userdata.ext4.gz)" -le 201326592
+          gz=$(sha256sum out/dory-kali-userdata.ext4.gz)
+          printf '%s %s %s\n' "${gz%% *}" "${raw%% *}" "$bytes" > out/dory-kali-userdata.sha256
+          gzip -t out/dory-kali-userdata.ext4.gz
+          cp stage09b/storage-common.sh out/dory-storage-common.sh
+          cp stage09b/install.sh out/dory-kali-install.sh
+          cp stage09b/check.sh out/dory-kali-check.sh
+          for f in out/*.sh; do sh -n "$f"; done
+          (cd out && sha256sum *.sh *.gz *.sha256 > SHA256SUMS.txt)
+          cp input/packages.txt out/08c-packages.txt
+          printf '%s\n' 'DESTRUCTIVE: userdata only. Requires successful Stage09A RAM boot, matching geometry and explicit ERASE-USERDATA argument. No boot/system/cache changes. Full partition SHA256 readback, then write marker and verify after reboot. Not standalone bootable. Hardware unverified. No GPU firmware included.' > out/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage09b-kali-userdata-DESTRUCTIVE
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
