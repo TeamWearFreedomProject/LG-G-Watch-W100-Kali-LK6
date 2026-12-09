@@ -45,7 +45,18 @@ jobs:
           sudo e2fsck -fn dory-kali-userdata.ext4
           test "$(stat -c %s dory-kali-userdata.ext4)" = "$bytes"
           sudo dumpe2fs -h dory-kali-userdata.ext4 > out/filesystem-info.txt
-          sudo debugfs -R 'cat /etc/os-release' dory-kali-userdata.ext4 2>/dev/null | grep -Fx 'ID=kali'
+          # Validate the actual filesystem through a read-only loop mount:
+          # debugfs cat does not reliably follow the final os-release symlink.
+          mkdir -p verify-root
+          sudo mount -t ext4 -o loop,ro,noload dory-kali-userdata.ext4 verify-root
+          trap 'sudo umount verify-root' EXIT
+          sudo ls -l verify-root/etc/os-release
+          sudo grep -Fx 'ID=kali' verify-root/etc/os-release
+          sudo test -x verify-root/usr/bin/bash
+          sudo test -x verify-root/usr/bin/dpkg
+          sudo test -x verify-root/usr/local/bin/dory-egl-clear
+          sudo umount verify-root
+          trap - EXIT
           raw=$(sha256sum dory-kali-userdata.ext4)
           gzip -6 -c dory-kali-userdata.ext4 > out/dory-kali-userdata.ext4.gz
           test "$(stat -c %s out/dory-kali-userdata.ext4.gz)" -le 201326592
