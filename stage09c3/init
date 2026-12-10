@@ -1,0 +1,179 @@
+#!/bin/sh
+# Stage 04: RAM-only, authenticated USB ADB; no network or storage mounts.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root TMPDIR=/tmp SHELL=/bin/sh
+umask 077
+forever() { while :; do sleep 10; done; }
+# Last-resort recovery even if init stalls. A successful shell can opt to stay up.
+( sleep 300; [ -f /run/stage04.keep ] || /bin/busybox poweroff -f ) &
+mkdir -p /proc /sys /dev /run /tmp /root
+early_fail() { sleep 15; /bin/busybox poweroff -f; forever; }
+mount -t devtmpfs devtmpfs /dev || early_fail
+mount -t proc proc /proc || early_fail
+mount -t sysfs sysfs /sys || early_fail
+mount -t tmpfs tmpfs /run || early_fail
+/bin/busybox sh /dory-thermal-guard.sh &
+thermal_pid=$!
+now() { read -r u rest < /proc/uptime; printf '%s\n' "${u%%.*}"; }
+start=$(now)
+g=/sys/kernel/config/usb_gadget/dory
+log() { printf '%s\n' "dory-stage04: $*" > /dev/kmsg; printf '%s\n' "$*" >> /run/stage04.log; }
+fail() {
+    log "$1"
+    if [ -n "${pid:-}" ]; then kill "$pid" 2>/dev/null || :; fi
+    if [ -w "$g/UDC" ]; then printf '\n' > "$g/UDC" 2>/dev/null || :; fi
+    while [ "$(( $(now) - start ))" -lt "$2" ]; do sleep 1; done
+    /bin/busybox poweroff -f
+    forever
+}
+mkdir -p /dev/pts /dev/usb-ffs/adb /sys/kernel/config || fail mkdir 25
+mount -t devpts devpts /dev/pts || fail devpts 25
+mount -t configfs configfs /sys/kernel/config || fail configfs 25
+[ -s /adb_keys ] || fail missing-public-key 40
+mkdir -p /data/misc/adb || fail key-dir 40
+cp /adb_keys /data/misc/adb/adb_keys || fail key-copy 40
+chmod 600 /data/misc/adb/adb_keys || fail key-permissions 40
+sample=
+for i in $(seq 1 20); do
+    set -- /sys/bus/platform/drivers/dory-usbin-monitor/*/sample
+    if [ "$#" = 1 ] && [ -r "$1" ]; then sample=$1; break; fi
+    sleep 1
+done
+[ -n "$sample" ] || fail pmic-provider-missing 65
+for i in $(seq 1 20); do
+    set -- /sys/class/udc/*
+    [ "$#" = 1 ] && [ -e "$1" ] && break
+    sleep 1
+done
+[ "$#" = 1 ] && [ -e "$1" ] || fail udc-missing 90
+udc=${1##*/}
+mkdir -p "$g" || fail gadget-setup 110
+printf '0x1d6b' > "$g/idVendor" || fail gadget-vid 110
+printf '0x0104' > "$g/idProduct" || fail gadget-pid 110
+printf '0x0400' > "$g/bcdDevice" || fail gadget-version 110
+mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409" "$g/functions/ffs.adb" || fail gadget-setup 110
+printf 'Team Wear Freedom Project' > "$g/strings/0x409/manufacturer"
+printf 'Dory Stage 04 ADB' > "$g/strings/0x409/product"
+printf 'DORY-STAGE04' > "$g/strings/0x409/serialnumber"
+printf 'ADB only' > "$g/configs/c.1/strings/0x409/configuration"
+ln -s "$g/functions/ffs.adb" "$g/configs/c.1/ffs.adb" || fail gadget-link 110
+# Keep the same authenticated ADB implementation and USB identity.
+# Only the transport is restarted, never the thermal guard or kernel.
+B=/bin/busybox
+pid=
+attempt=0
+heartbeat_armed=0
+last_heartbeat=0
+health(){
+    kill -0 "$thermal_pid" 2>/dev/null || fail thermal-guard-exited 0
+    if "$B" grep -q '^MODE=POWER_OFF$' /run/stage09c-state 2>/dev/null; then
+        fail thermal-poweroff 0
+    fi
+}
+teardown(){
+    if [ -n "$("$B" cat "$g/UDC")" ]; then
+        printf '\n' > "$g/UDC" || return 1
+    fi
+    if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null || :
+        for i in 1 2 3; do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+        done
+        kill -KILL "$pid" 2>/dev/null || :
+        # Never block indefinitely waiting for an uninterruptible task.
+        for i in 1 2 3; do
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+        done
+        kill -0 "$pid" 2>/dev/null && return 1
+        wait "$pid" 2>/dev/null || :
+        pid=
+    fi
+    if "$B" grep -q ' /dev/usb-ffs/adb ' /proc/mounts; then
+        umount /dev/usb-ffs/adb || return 1
+    fi
+    [ ! -e /dev/usb-ffs/adb/ep1 ] && [ ! -e /dev/usb-ffs/adb/ep2 ]
+}
+bringup(){
+    health
+    mount -t functionfs adb /dev/usb-ffs/adb || return 1
+    unset ADBD_PORT
+    /usr/bin/adbd --device_banner=device >> /run/adbd.log 2>&1 &
+    pid=$!
+    for i in $(seq 1 25); do
+        health
+        kill -0 "$pid" 2>/dev/null || return 1
+        if [ -e /dev/usb-ffs/adb/ep1 ] && [ -e /dev/usb-ffs/adb/ep2 ]; then
+            printf '%s' "$udc" > "$g/UDC" || return 1
+            log "gadget bound; host authentication required; attempt=$attempt"
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+# First connection uses precisely the existing gadget settings.
+reason=initial
+while :; do
+    health
+    [ "$attempt" -le 4 ] || fail usb-recovery-budget-exhausted 0
+    if ! bringup; then
+        reason=bringup-failed
+    else
+        bound=$(now)
+        last_heartbeat=$bound
+        disconnected_since=0
+        configured=0
+        reason=
+        while :; do
+            health
+            tick=$(now)
+            kill -0 "$pid" 2>/dev/null || { reason=adbd-exit; break; }
+            read -r state < "/sys/class/udc/$udc/state" || state=unknown
+            read -r val < "$sample" || val=unknown
+            if [ -f /run/stage09c3.heartbeat ]; then
+                beat=$("$B" cat /run/stage09c3.heartbeat)
+                case "$beat" in
+                    ''|*[!0-9]*) ;;
+                    *) if [ "$beat" -le "$tick" ] && [ "$beat" -ge "$bound" ]; then
+                           heartbeat_armed=1
+                           [ "$beat" -le "$last_heartbeat" ] || last_heartbeat=$beat
+                       fi ;;
+                esac
+            fi
+            printf 'USBIN=%s UDC=%s ATTEMPT=%s HEARTBEAT_ARMED=%s HEARTBEAT_AGE=%s ADB_PID=%s\n' "$val" "$state" "$attempt" "$heartbeat_armed" "$((tick-last_heartbeat))" "$pid" > /run/stage04-state.tmp
+            mv -f /run/stage04-state.tmp /run/stage04-state
+            if [ "$state" = configured ]; then
+                configured=1
+                disconnected_since=0
+            elif [ "$val" = 1 ]; then
+                [ "$disconnected_since" -ne 0 ] || disconnected_since=$tick
+                if [ "$configured" = 1 ] && [ "$((tick-disconnected_since))" -ge 12 ]; then
+                    reason=udc-unconfigured; break
+                fi
+            else
+                disconnected_since=0
+            fi
+            if [ "$val" = 1 ] && [ "$heartbeat_armed" = 1 ] && [ "$((tick-last_heartbeat))" -ge 45 ]; then
+                reason=host-heartbeat-timeout; break
+            fi
+            if [ "$configured" = 0 ] && [ "$val" = 1 ] && [ "$((tick-bound))" -ge 60 ]; then
+                reason=enumeration-timeout; break
+            fi
+            sleep 1
+        done
+    fi
+    log "USB recovery: $reason"
+    teardown || fail usb-teardown-failed 0
+    attempt=$((attempt+1))
+    health
+    sleep 3
+    # Do not continuously re-enumerate if physically unplugged.
+    while :; do
+        health
+        read -r val < "$sample" || val=unknown
+        [ "$val" = 1 ] && break
+        sleep 2
+    done
+done
