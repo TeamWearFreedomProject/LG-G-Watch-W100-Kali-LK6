@@ -1,0 +1,38 @@
+name: Dory Stage 09C3 USB ADB recovery
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  repack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Retrieve exact tested 09C2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 48452535857 --repo "$GITHUB_REPOSITORY" --name kali-dory-stage09c2-NOT-FOR-FLASH --dir input
+          (cd input && sha256sum -c SHA256SUMS.txt)
+          echo '60d0c716b9620565dce5892d82f6b906c072b9b7eaf2f01e15a718ab666c7731  input/kali-dory-stage09c2-NOT-FOR-FLASH.img' | sha256sum -c -
+      - name: Validate scripts and repack
+        run: |
+          set -euo pipefail
+          sh -n stage09c3/init
+          sh -n stage09c3/diagnose.sh
+          python3 stage09c3/repack.py
+          cp stage09c3/diagnose.sh out/dory-thermal-diagnose.sh
+          cp input/kernel.config out/
+          (cd out && sha256sum *.img *.sh boot-report.json kernel.config > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kali-dory-stage09c3-NOT-FOR-FLASH
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
