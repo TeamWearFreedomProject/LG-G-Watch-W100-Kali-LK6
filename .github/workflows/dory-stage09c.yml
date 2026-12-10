@@ -97,9 +97,9 @@ jobs:
           set -euo pipefail
           make qcom_defconfig
           scripts/config --enable EXTCON --enable MFD_SPMI_PMIC --enable REGMAP_SPMI --enable NAMESPACES --enable NET_NS --enable INET --enable USB_CONFIGFS_RNDIS --enable MMC --enable MMC_BLOCK --enable MMC_SDHCI --enable MMC_SDHCI_PLTFM --enable MMC_SDHCI_MSM --enable PARTITION_ADVANCED --enable EFI_PARTITION --set-val MMC_BLOCK_MINORS 32 --enable DRM --enable DRM_MSM --enable DRM_MSM_MDP5 --enable DRM_MSM_DSI --enable DRM_MSM_DSI_28NM_PHY --enable QCOM_OCMEM --enable MSM_IOMMU --enable QCOM_IOMMU --enable IOMMU_IO_PGTABLE_ARMV7S --enable DEBUG_FS --enable BLK_DEV_LOOP --enable SQUASHFS --enable SQUASHFS_XZ --enable PM_DEVFREQ --enable DEVFREQ_GOV_SIMPLE_ONDEMAND --disable DRM_MSM_MDP4 --disable DRM_MSM_DPU --disable DRM_MSM_DP --disable DRM_MSM_HDMI
-          scripts/config --enable QCOM_CLK_APCS_MSM8916 --enable QCOM_A7PLL --enable CPU_THERMAL --enable QCOM_TSENS --enable NVMEM_QCOM_QFPROM --enable CPUFREQ_DT --enable CPU_FREQ_GOV_POWERSAVE --enable CPU_FREQ_GOV_SCHEDUTIL --disable CPU_FREQ_DEFAULT_GOV_SCHEDUTIL --enable CPU_FREQ_DEFAULT_GOV_POWERSAVE --set-val THERMAL_EMERGENCY_POWEROFF_DELAY_MS 3000
+          scripts/config --enable QCOM_CLK_APCS_MSM8916 --enable QCOM_A53PLL --disable QCOM_A7PLL --enable CPU_THERMAL --enable QCOM_TSENS --enable NVMEM_QCOM_QFPROM --enable CPUFREQ_DT --enable CPU_FREQ_GOV_POWERSAVE --enable CPU_FREQ_GOV_SCHEDUTIL --disable CPU_FREQ_DEFAULT_GOV_SCHEDUTIL --enable CPU_FREQ_DEFAULT_GOV_POWERSAVE --set-val THERMAL_EMERGENCY_POWEROFF_DELAY_MS 3000
           make olddefconfig
-          for option in QCOM_CLK_APCS_MSM8916 QCOM_A7PLL QCOM_APCS_IPC CPU_THERMAL QCOM_TSENS NVMEM_QCOM_QFPROM CPUFREQ_DT CPU_FREQ_GOV_POWERSAVE CPU_FREQ_GOV_SCHEDUTIL CPU_FREQ_DEFAULT_GOV_POWERSAVE THERMAL_OF POWER_RESET_MSM; do
+          for option in QCOM_CLK_APCS_MSM8916 QCOM_A53PLL QCOM_APCS_IPC CPU_THERMAL QCOM_TSENS NVMEM_QCOM_QFPROM CPUFREQ_DT CPU_FREQ_GOV_POWERSAVE CPU_FREQ_GOV_SCHEDUTIL CPU_FREQ_DEFAULT_GOV_POWERSAVE THERMAL_OF POWER_RESET_MSM; do
               grep -Fx "CONFIG_${option}=y" .config
           done
           grep -Fx "CONFIG_THERMAL_EMERGENCY_POWEROFF_DELAY_MS=3000" .config
@@ -112,6 +112,9 @@ jobs:
           set -euo pipefail
           make -j"$(nproc)" zImage qcom/qcom-apq8026-lg-dory.dtb 2>&1 | tee ../out/kernel-build.log
           grep -w dory_probe System.map
+          grep -w qcom_a53pll_probe System.map
+          grep -w qcom_apcs_msm8916_clk_probe System.map
+          grep -F 'qcom,msm8226-a7pll' drivers/clk/qcom/a53-pll.c
           dtc -I dtb -O dts -o ../out/dory-stage03e-decoded.dts arch/arm/boot/dts/qcom/qcom-apq8026-lg-dory.dtb
           cp .config ../out/kernel.config
       - name: Build standalone ARMhf DRM information probe
