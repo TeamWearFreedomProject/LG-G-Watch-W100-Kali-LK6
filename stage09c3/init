@@ -125,6 +125,7 @@ while :; do
         last_heartbeat=$bound
         disconnected_since=0
         configured=0
+        previous_vbus=unknown
         reason=
         while :; do
             health
@@ -132,6 +133,15 @@ while :; do
             kill -0 "$pid" 2>/dev/null || { reason=adbd-exit; break; }
             read -r state < "/sys/class/udc/$udc/state" || state=unknown
             read -r val < "$sample" || val=unknown
+            if [ -f /run/stage09c3.disarm ]; then
+                heartbeat_armed=0
+                "$B" rm -f /run/stage09c3.heartbeat /run/stage09c3.disarm
+                last_heartbeat=$tick
+            fi
+            if [ "$previous_vbus" = 0 ] && [ "$val" = 1 ]; then
+                reason=vbus-returned; break
+            fi
+            previous_vbus=$val
             if [ -f /run/stage09c3.heartbeat ]; then
                 beat=$("$B" cat /run/stage09c3.heartbeat)
                 case "$beat" in
