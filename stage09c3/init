@@ -91,13 +91,13 @@ teardown(){
         pid=
     fi
     if "$B" grep -q ' /dev/usb-ffs/adb ' /proc/mounts; then
-        umount /dev/usb-ffs/adb || return 1
+        "$B" umount /dev/usb-ffs/adb || return 1
     fi
     [ ! -e /dev/usb-ffs/adb/ep1 ] && [ ! -e /dev/usb-ffs/adb/ep2 ]
 }
 bringup(){
     health
-    mount -t functionfs adb /dev/usb-ffs/adb || return 1
+    "$B" mount -t functionfs adb /dev/usb-ffs/adb || return 1
     unset ADBD_PORT
     /usr/bin/adbd --device_banner=device >> /run/adbd.log 2>&1 &
     pid=$!
@@ -153,7 +153,7 @@ while :; do
                 esac
             fi
             printf 'USBIN=%s UDC=%s ATTEMPT=%s HEARTBEAT_ARMED=%s HEARTBEAT_AGE=%s ADB_PID=%s\n' "$val" "$state" "$attempt" "$heartbeat_armed" "$((tick-last_heartbeat))" "$pid" > /run/stage04-state.tmp
-            mv -f /run/stage04-state.tmp /run/stage04-state
+            "$B" mv -f /run/stage04-state.tmp /run/stage04-state || log "state-update-failed"
             if [ "$state" = configured ]; then
                 configured=1
                 disconnected_since=0
