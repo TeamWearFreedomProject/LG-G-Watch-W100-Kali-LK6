@@ -113,7 +113,9 @@ static struct attribute *dory_usbin_attrs[] = {
 	&dev_attr_audit.attr,
 	NULL
 };
-ATTRIBUTE_GROUPS(dory_usbin);
+static const struct attribute_group dory_usbin_group = {
+	.attrs = dory_usbin_attrs,
+};
 
 static void dory_stop(void *data)
 {
@@ -147,7 +149,7 @@ static int dory_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	platform_set_drvdata(pdev, d);
-	ret = devm_device_add_groups(dev, dory_usbin_groups);
+	ret = devm_device_add_group(dev, &dory_usbin_group);
 	if (ret)
 		return ret;
 	INIT_DELAYED_WORK(&d->poll, dory_poll);
