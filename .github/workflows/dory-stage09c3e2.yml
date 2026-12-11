@@ -20,7 +20,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross rsync binutils-arm-linux-gnueabihf build-essential flex bison bc libssl-dev libelf-dev device-tree-compiler curl cpio xz-utils
-      - name: Retrieve verified kernel source and Stage 01 boot image
+      - name: Retrieve verified kernel source and 09C3C RAM template
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -28,12 +28,10 @@ jobs:
           curl --fail --location --retry 3 -o linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.tar.xz
           echo '9106a4605da9e31ff17659d958782b815f9591ab308d03b0ee21aad6c7dced4b  linux.tar.xz' | sha256sum -c -
           tar -xf linux.tar.xz
-          mkdir -p input input/auth out
-          gh run download 46805714895 --repo "$GITHUB_REPOSITORY" --name kali-dory-stage01-diagnostic-boot-NOT-FOR-FLASH --dir input
-          (cd input && sha256sum -c SHA256SUMS)
-          gh run download 47037730823 --repo "$GITHUB_REPOSITORY" --name kali-dory-stage04-usb-adb-NOT-FOR-FLASH --dir input/auth
-          (cd input/auth && sha256sum -c SHA256SUMS)
-          echo 'b0cb14a0fd21ae5d85cd86a06b4fb0ca573ea3e8c69798089bb3e43ac8410ec9  input/kali-dory-stage01-diagnostic-boot.img' | sha256sum -c -
+          mkdir -p input out
+          gh run download 48682724450 --repo "$GITHUB_REPOSITORY" --name kali-dory-stage09c3c-NOT-FOR-FLASH --dir input
+          (cd input && sha256sum -c SHA256SUMS.txt)
+          echo '34b2d369a58cd4f343a4d200295147e2ec79e71aae3f1823454721f69eac1efb  input/kali-dory-stage09c3c-NOT-FOR-FLASH.img' | sha256sum -c -
       - name: Integrate Dory read-only presence provider
         run: |
           set -euo pipefail
@@ -61,8 +59,7 @@ jobs:
           python3 stage06/prepare.py
           python3 stage07a/prepare.py
           python3 stage07b/diagnose.py
-          sh -n stage03e/init
-          python3 -m py_compile stage03e/repack.py
+          python3 -m py_compile stage09c3e-common/repack.py
       - name: Collect stock GPU and IOMMU source evidence
         run: |
           set -euo pipefail
@@ -173,23 +170,14 @@ jobs:
           assert 'dr_mode = "peripheral";' in d
           print("Two extcon consumers, SMBB disabled, peripheral mode")
           PY
-          python3 stage03e/repack.py
-          python3 stage06/repack.py
-          python3 stage07a/finalize.py
-          python3 stage07b/finalize.py
-          python3 stage07c/finalize.py
-          python3 stage07d/finalize.py
-          python3 stage07e/finalize.py
-          python3 stage07f/finalize.py
-          python3 stage08a/finalize.py
-          python3 stage08b/finalize.py
-          python3 stage09a/finalize.py
-          python3 stage09c3e2/repack.py
+          python3 stage09c3e-common/repack.py e2
           sh -n out/stage09c3e2-init.sh
           cp stage09c3e2/diagnose.sh out/dory-power-audit.sh
+          cp stage09c3d/verify.sh out/dory-kali-verify.sh
+          cp input/watch-usb.ps1.txt out/
           cp stage09c3b/diagnose.sh out/dory-thermal-diagnose.sh
           cp stage09a/storage-probe.sh out/dory-storage-probe.sh
-          (cd out && sha256sum *.img dory-drm-info dory-gpu-write dory-storage-probe.sh dory-thermal-diagnose.sh dory-power-audit.sh > SHA256SUMS.txt)
+          (cd out && sha256sum *.img dory-drm-info dory-gpu-write dory-storage-probe.sh dory-thermal-diagnose.sh dory-power-audit.sh dory-kali-verify.sh watch-usb.ps1.txt boot-report.json kernel.config > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
           name: kali-dory-stage09c3e2-usb-NOT-FOR-FLASH
