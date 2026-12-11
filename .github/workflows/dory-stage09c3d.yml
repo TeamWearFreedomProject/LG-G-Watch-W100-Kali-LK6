@@ -1,0 +1,37 @@
+name: Dory Stage 09C3D persistent Kali read-only verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  repack:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Retrieve exact successful 09C3C
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 48682724450 --repo "$GITHUB_REPOSITORY" --name kali-dory-stage09c3c-NOT-FOR-FLASH --dir input
+          (cd input && sha256sum -c SHA256SUMS.txt)
+          echo '34b2d369a58cd4f343a4d200295147e2ec79e71aae3f1823454721f69eac1efb  input/kali-dory-stage09c3c-NOT-FOR-FLASH.img' | sha256sum -c -
+      - name: Validate and repack
+        run: |
+          set -euo pipefail
+          sh -n stage09c3d/verify.sh
+          python3 stage09c3d/repack.py
+          cp stage09c3d/verify.sh out/dory-kali-verify.sh
+          cp input/watch-usb.ps1.txt input/kernel.config out/
+          (cd out && sha256sum *.img *.sh README.txt watch-usb.ps1.txt boot-report.json kernel.config > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kali-dory-stage09c3d-NOT-FOR-FLASH
+          path: out/
+          if-no-files-found: error
+          retention-days: 14
