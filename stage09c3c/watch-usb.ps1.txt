@@ -1,0 +1,24 @@
+# Paste into a second PowerShell window before RAM boot.
+# No administrator access or execution-policy changes needed.
+$log = Join-Path $PWD "dory-usb-transitions.txt"
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$previous = $null
+"Host USB trace started: $(Get-Date -Format o)" | Set-Content $log
+while ($sw.Elapsed.TotalSeconds -lt 160) {
+    $devices = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue |
+        Where-Object { $_.InstanceId -match 'VID_(1D6B|05C6|1004|18D1|0BB4)' } |
+        ForEach-Object {
+            if ($_.InstanceId -match 'VID_[0-9A-F]{4}&PID_[0-9A-F]{4}') {
+                "$($Matches[0]) $($_.FriendlyName) [$($_.Status)]"
+            }
+        } | Sort-Object -Unique)
+    $state = $devices -join '; '
+    if (-not $state) { $state = 'NO_MATCHING_USB_DEVICE' }
+    if ($state -ne $previous) {
+        $line = '{0,7:F2}s {1} {2}' -f $sw.Elapsed.TotalSeconds,(Get-Date -Format o),$state
+        $line | Tee-Object -FilePath $log -Append
+        $previous = $state
+    }
+    Start-Sleep -Milliseconds 700
+}
+"Host trace ended: $(Get-Date -Format o)" | Add-Content $log
